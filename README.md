@@ -57,12 +57,14 @@ npm install
 npm start
 ```
 
+Free-tier planning needs OpenCode installed and logged in on the same machine. The agent auto-starts the local OpenCode service if it is not running. No Console API key is required for free models.
+
 Model-driven planning (OpenCode Zen):
 
 - Default model: `opencode/big-pickle`. The catalog is fetched live from `https://opencode.ai/zen/v1/models` and cached for one hour.
 - Direct inference uses `https://opencode.ai/inference/openai/v1/chat/completions` with `Authorization: Bearer <zen-key>`. The `/inference/go` path is blocked in code.
 - The agent reads the Zen key connected in OpenCode (`opencode` provider settings). You can also set `$env:OPENCODE_API_KEY = "oc_sk_..."` or `$env:OPENCODE_ZEN_API_KEY`. The literal `"public"` is treated as no key.
-- Without a key, free-tier models fall back to the official locally registered OpenCode client from `~/.local/state/opencode/service.json`. That is not the Go gateway.
+- Without a key, free-tier models use the official local OpenCode client. If OpenCode is installed but its background service has not started, the agent runs `opencode service start` automatically and reads `~/.local/state/opencode/service.json`. That is not the Go gateway.
 - Open the terminal and click **Model: …** in the header. Type to search, use ↑/↓ and Enter, and see FREE/PAID/CURRENT badges — the same flow as OpenCode’s `/models`. The choice persists in `config/local.json`.
 - If a model is unavailable or quota-limited, the agent tries other free Zen models, then the official OpenCode client. If all are unavailable, it says so plainly and changes nothing — it does not fall back to regex prompt guessing.
 - Override for one run with `$env:AGENT_MODEL = "opencode/deepseek-v4.1-flash-free"`.

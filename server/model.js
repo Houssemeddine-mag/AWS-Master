@@ -8,6 +8,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import {
   getZenFreeAlternatives,
   zenApiKey,
@@ -49,6 +50,44 @@ export function discoverOpencodeService() {
         return { url: String(data.url).replace(/\/$/, ''), password: String(data.password), source: file };
       }
     } catch { /* try next candidate */ }
+  }
+  return null;
+}
+
+let autoStartAttempt = { at: 0, started: false };
+
+// OpenCode free-tier chat models only work through the official local client.
+// If the CLI is installed but the shared service has never been started, start
+// it automatically instead of asking for a paid Console key.
+export async function ensureOpencodeService({ logger } = {}) {
+  const existing = discoverOpencodeService();
+  if (existing) return existing;
+
+  const now = Date.now();
+  if (autoStartAttempt.started && now - autoStartAttempt.at < 30000) {
+    return discoverOpencodeService();
+  }
+  autoStartAttempt = { at: now, started: true };
+
+  try {
+    const result = spawnSync('opencode', ['service', 'start'], {
+      shell: true,
+      windowsHide: true,
+      stdio: 'ignore',
+      timeout: 15000
+    });
+    if (result.error) throw result.error;
+    if (result.status !== 0 && result.status !== null) throw new Error(`exit ${result.status}`);
+  } catch (err) {
+    logger?.(`model: could not auto-start OpenCode service (${err.message})`);
+    return null;
+  }
+
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    const service = discoverOpencodeService();
+    if (service) return service;
+    await new Promise(resolve => setTimeout(resolve, 150));
   }
   return null;
 }
@@ -497,9 +536,11 @@ export async function chatWithTools(cfg, {
       logger?.('model: no OPENCODE_API_KEY; using the official OpenCode client (not Go)');
     }
 
-    // Free-tier models generally require the official OpenCode client. That
-    // local service is not the Go gateway; it is only a fallback for free models.
-    if (discoverOpencodeService()) {
+    // Free-tier models require the official OpenCode client. If OpenCode is
+    // installed but its background service has not started yet, start it here.
+    // That local service is not the Go gateway.
+    const service = await ensureOpencodeService({ logger });
+    if (service) {
       for (const model of attempts) {
         try {
           const { content } = await opencodeChat(cfg, { messages, tools, toolHandler, onDelta, signal, model });
@@ -512,7 +553,10 @@ export async function chatWithTools(cfg, {
       }
     }
 
-    throw lastError || new Error('No OpenCode Zen model available. Set OPENCODE_API_KEY or run the OpenCode service.');
+    const detail = lastError ? ` Last error: ${lastError.message}` : '';
+    throw new Error(
+      'No usable OpenCode model. Free models require the local OpenCode client: install/open/log in to OpenCode, or connect a Zen key. There is no Go-gateway fallback.' + detail
+    );
   }
 
   return runToolLoop(cfg, { messages, tools, onDelta, toolHandler, maxTurns, signal });

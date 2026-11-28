@@ -10,7 +10,7 @@ import { executePlan } from './executor.js';
 import { listActions, getAction } from './actions/registry.js';
 import { ensureDocsFresh, enrichPlan, searchDocs, docsStats, recentUpdates } from './docs/index.js';
 import { verifyPlanCost } from './cost/verify.js';
-import { isModelConfigured, opencodeServiceUrl, modelGatewayAsync, resolveZenApiKey } from './model.js';
+import { isModelConfigured, opencodeServiceUrl, modelGatewayAsync, resolveZenApiKey, ensureOpencodeService } from './model.js';
 import { consoleTargetForDecision, formatAnswer } from './conversation.js';
 import { listZenModels, isZenModel, ZEN_MODELS_URL, ZEN_CHAT_URL, ZEN_API_BASE, assertZenUrl } from './zen.js';
 
@@ -143,6 +143,7 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'GET' && url.pathname === '/api/models') {
     const models = await listZenModels(cfg);
     const key = await resolveZenApiKey(cfg);
+    if (!isModelConfigured(cfg)) await ensureOpencodeService({ logger: internalLogger });
     return json(res, 200, {
       catalog: 'OpenCode Zen',
       catalogUrl: ZEN_MODELS_URL,
@@ -177,6 +178,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'GET' && url.pathname === '/api/model/status') {
+    if (!isModelConfigured(cfg)) await ensureOpencodeService({ logger: internalLogger });
     const gateway = await modelGatewayAsync(cfg);
     const key = await resolveZenApiKey(cfg);
     return json(res, 200, {
@@ -291,6 +293,11 @@ server.listen(cfg.port, cfg.host, () => {
   ensureDocsFresh(cfg, { logger: internalLogger }).catch(err => {
     internalLogger(`docs index not ready: ${err.message}`);
   });
+  if (!isModelConfigured(cfg)) {
+    ensureOpencodeService({ logger: internalLogger }).catch(err => {
+      internalLogger(`OpenCode service not available: ${err.message}`);
+    });
+  }
 });
 
 setInterval(refreshState, cfg.observer.intervalMs);
