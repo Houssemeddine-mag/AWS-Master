@@ -10,7 +10,7 @@ import { executePlan } from './executor.js';
 import { listActions, getAction } from './actions/registry.js';
 import { ensureDocsFresh, enrichPlan, searchDocs, docsStats, recentUpdates } from './docs/index.js';
 import { verifyPlanCost } from './cost/verify.js';
-import { isModelConfigured, opencodeServiceUrl, modelGatewayAsync, resolveZenApiKey, ensureOpencodeService } from './model.js';
+import { isModelConfigured, opencodeServiceUrl, modelGatewayAsync, resolveZenApiKey, ensureOpencodeService, opencodeDiagnostics } from './model.js';
 import { consoleTargetForDecision, formatAnswer } from './conversation.js';
 import { listZenModels, isZenModel, ZEN_MODELS_URL, ZEN_CHAT_URL, ZEN_API_BASE, assertZenUrl } from './zen.js';
 
@@ -191,6 +191,7 @@ const server = http.createServer(async (req, res) => {
       inferenceUrl: assertZenUrl(ZEN_CHAT_URL),
       model: cfg.model.model,
       serviceUrl: gateway === 'opencode-client' ? opencodeServiceUrl() : null,
+      opencode: opencodeDiagnostics(),
       active: isModelConfigured(cfg) && cfg.model.planningEnabled
     });
   }

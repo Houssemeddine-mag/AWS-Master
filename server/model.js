@@ -54,31 +54,72 @@ export function discoverOpencodeService() {
   return null;
 }
 
-let autoStartAttempt = { at: 0, started: false };
+let autoStartAttempt = { at: 0, started: false, error: null };
+let cliProbe = { at: 0, data: null };
+
+export function opencodeCliDiagnostic() {
+  if (cliProbe.data && Date.now() - cliProbe.at < 60000) return cliProbe.data;
+
+  let data;
+  try {
+    const result = spawnSync('opencode', ['--version'], {
+      shell: true,
+      windowsHide: true,
+      encoding: 'utf8',
+      timeout: 10000
+    });
+    const output = `${result.stdout || ''}${result.stderr || ''}`.trim();
+    if (result.error) throw result.error;
+    if (result.status !== 0 && result.status !== null) {
+      throw new Error(output ? output.split('\n')[0].slice(0, 300) : `exit ${result.status}`);
+    }
+    data = { installed: true, version: output.split('\n')[0].slice(0, 100), error: null };
+  } catch (err) {
+    data = { installed: false, version: null, error: err.message };
+  }
+
+  cliProbe = { at: Date.now(), data };
+  return data;
+}
+
+export function opencodeDiagnostics() {
+  return {
+    serviceUrl: opencodeServiceUrl(),
+    autoStartError: autoStartAttempt.error,
+    cli: opencodeCliDiagnostic()
+  };
+}
 
 // OpenCode free-tier chat models only work through the official local client.
 // If the CLI is installed but the shared service has never been started, start
 // it automatically instead of asking for a paid Console key.
 export async function ensureOpencodeService({ logger } = {}) {
   const existing = discoverOpencodeService();
-  if (existing) return existing;
+  if (existing) {
+    autoStartAttempt.error = null;
+    return existing;
+  }
 
   const now = Date.now();
   if (autoStartAttempt.started && now - autoStartAttempt.at < 30000) {
     return discoverOpencodeService();
   }
-  autoStartAttempt = { at: now, started: true };
+  autoStartAttempt = { at: now, started: true, error: null };
 
   try {
     const result = spawnSync('opencode', ['service', 'start'], {
       shell: true,
       windowsHide: true,
-      stdio: 'ignore',
+      encoding: 'utf8',
       timeout: 15000
     });
+    const output = `${result.stdout || ''}${result.stderr || ''}`.trim();
     if (result.error) throw result.error;
-    if (result.status !== 0 && result.status !== null) throw new Error(`exit ${result.status}`);
+    if (result.status !== 0 && result.status !== null) {
+      throw new Error(output ? output.split('\n')[0].slice(0, 300) : `exit ${result.status}`);
+    }
   } catch (err) {
+    autoStartAttempt.error = err.message;
     logger?.(`model: could not auto-start OpenCode service (${err.message})`);
     return null;
   }
@@ -86,9 +127,13 @@ export async function ensureOpencodeService({ logger } = {}) {
   const deadline = Date.now() + 5000;
   while (Date.now() < deadline) {
     const service = discoverOpencodeService();
-    if (service) return service;
+    if (service) {
+      autoStartAttempt.error = null;
+      return service;
+    }
     await new Promise(resolve => setTimeout(resolve, 150));
   }
+  autoStartAttempt.error = 'OpenCode service did not become ready after `opencode service start`.';
   return null;
 }
 
@@ -553,9 +598,15 @@ export async function chatWithTools(cfg, {
       }
     }
 
-    const detail = lastError ? ` Last error: ${lastError.message}` : '';
+    const diag = opencodeDiagnostics();
+    const reasons = [];
+    if (!diag.cli.installed) reasons.push(`OpenCode CLI not found (${diag.cli.error})`);
+    else if (diag.autoStartError) reasons.push(`OpenCode auto-start failed (${diag.autoStartError})`);
+    else if (!diag.serviceUrl) reasons.push('OpenCode service was not found');
+    if (lastError) reasons.push(`model error: ${lastError.message}`);
+    const detail = reasons.length ? ` ${reasons.join('; ')}.` : '';
     throw new Error(
-      'No usable OpenCode model. Free models require the local OpenCode client: install/open/log in to OpenCode, or connect a Zen key. There is no Go-gateway fallback.' + detail
+      'No usable OpenCode model. Free models require the local OpenCode client; there is no Go-gateway fallback.' + detail
     );
   }
 
