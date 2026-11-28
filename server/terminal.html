@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AWS Agent</title>
+<style>
+  :root { color-scheme: dark; --bg:#0b0f14; --panel:#111820; --line:#1f2a36; --fg:#d7e2ee; --dim:#7f91a5; --ok:#4ade80; --warn:#fbbf24; --err:#f87171; --accent:#60a5fa; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:13px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace; height:100vh; display:flex; flex-direction:column; }
+  header { display:flex; align-items:center; gap:10px; padding:10px 14px; background:var(--panel); border-bottom:1px solid var(--line); }
+  header h1 { font-size:13px; margin:0; font-weight:600; letter-spacing:.02em; }
+  .dot { width:8px; height:8px; border-radius:50%; background:var(--err); box-shadow:0 0 8px currentColor; }
+  .dot.on { background:var(--ok); }
+  .region { color:var(--accent); font-size:12px; white-space:nowrap; }
+  .spacer { flex:1; }
+  button { background:#18242f; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:5px 10px; cursor:pointer; font:inherit; }
+  button:hover { border-color:var(--accent); }
+  button.primary { background:#1d4ed8; border-color:#1d4ed8; color:white; }
+  button.danger { background:#7f1d1d; border-color:#7f1d1d; color:white; }
+  main { flex:1; overflow:auto; padding:12px 14px; }
+  #logs { white-space:pre-wrap; word-break:break-word; }
+  .line { padding:1px 0; }
+  .time { color:var(--dim); margin-right:8px; }
+  .info { color:var(--fg); } .ok { color:var(--ok); } .warn { color:var(--warn); } .error { color:var(--err); } .aws { color:var(--accent); }
+  .you { color:var(--dim); } .assistant { color:var(--fg); }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px 14px; margin:10px 0; white-space:pre-wrap; }
+  .card h2 { font-size:13px; margin:0 0 8px; color:var(--accent); }
+  .card pre { margin:0; font:inherit; white-space:pre-wrap; }
+  .row { display:flex; gap:8px; margin-top:10px; flex-wrap:wrap; }
+  input[type=text] { flex:1; min-width:180px; background:#0d141b; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:7px 10px; font:inherit; }
+  footer { padding:10px 14px; background:var(--panel); border-top:1px solid var(--line); display:flex; gap:8px; align-items:center; }
+  #state { color:var(--dim); font-size:12px; }
+  .model-btn { max-width:240px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .menu { position:absolute; top:48px; right:14px; width:380px; max-height:70vh; overflow:auto; background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px; z-index:10; box-shadow:0 12px 30px #0008; }
+  .menu.hidden { display:none; }
+  .menu input { width:100%; background:#0d141b; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:7px 10px; font:inherit; margin-bottom:8px; }
+  .menu-title { color:var(--dim); font-size:11px; margin-bottom:8px; }
+  .model-section { color:var(--dim); font-size:10px; text-transform:uppercase; letter-spacing:.08em; margin:8px 4px 4px; padding-top:6px; border-top:1px solid var(--line); }
+  .model-section:first-child { margin-top:0; padding-top:0; border-top:0; }
+  .model-item { display:flex; align-items:center; gap:8px; padding:8px; border:1px solid transparent; border-radius:6px; cursor:pointer; }
+  .model-item:hover, .model-item.active { background:#18242f; border-color:var(--line); }
+  .model-item.selected { border-color:var(--accent); }
+  .badge.current { color:var(--accent); border-color:var(--accent); }
+  .model-main { flex:1; min-width:0; }
+  .model-name { font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .model-meta { color:var(--dim); font-size:11px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .badge { font-size:10px; padding:2px 6px; border:1px solid var(--line); border-radius:10px; color:var(--dim); }
+  .badge.free { color:var(--ok); border-color:#14532d; }
+</style>
+</head>
+<body>
+<header>
+  <span class="dot" id="dot"></span>
+  <h1>AWS Agent</h1>
+  <span id="region" class="region" title="Pinned from the active AWS console tab">Region: reading…</span>
+  <span class="spacer"></span>
+  <button id="model-btn" class="model-btn" title="Change model — OpenCode Zen">Models…</button>
+  <button id="refresh">Refresh state</button>
+</header>
+<div id="model-menu" class="menu hidden">
+  <div class="menu-title" id="model-status">OpenCode Zen · loading catalog…</div>
+  <input id="model-search" type="text" placeholder="Search models… ↑↓ Enter Esc">
+  <div id="model-list"></div>
+</div>
+<main>
+  <div id="cards"></div>
+  <div id="logs"></div>
+</main>
+<footer>
+  <input id="task" type="text" placeholder="Ask about AWS or describe a change…">
+  <button id="send" class="primary">Send</button>
+</footer>
+<script src="/terminal.js"></script>
+</body>
+</html>

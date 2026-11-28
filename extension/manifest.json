@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "AWS Cloud Engineer Agent",
+  "version": "0.1.0",
+  "description": "Gives a local agent human-like visibility and control of your AWS console tab.",
+  "permissions": ["debugger", "tabs", "activeTab", "alarms", "storage"],
+  "host_permissions": [
+    "https://console.aws.amazon.com/*",
+    "https://*.console.aws.amazon.com/*",
+    "https://aws.amazon.com/*",
+    "https://*.aws.amazon.com/*",
+    "https://signin.aws.amazon.com/*",
+    "http://127.0.0.1:8787/*",
+    "ws://127.0.0.1:8787/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "AWS Cloud Engineer Agent"
+  }
+}

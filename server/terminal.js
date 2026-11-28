@@ -1,0 +1,319 @@
+const logsEl = document.getElementById('logs');
+const cardsEl = document.getElementById('cards');
+const dot = document.getElementById('dot');
+const taskEl = document.getElementById('task');
+const sendBtn = document.getElementById('send');
+const refreshBtn = document.getElementById('refresh');
+const modelBtn = document.getElementById('model-btn');
+const modelMenu = document.getElementById('model-menu');
+const modelSearch = document.getElementById('model-search');
+const modelList = document.getElementById('model-list');
+const modelStatus = document.getElementById('model-status');
+const regionEl = document.getElementById('region');
+let modelCatalog = [];
+let visibleModels = [];
+let highlightIndex = 0;
+
+let ws;
+let activePlan = null;
+
+function connect() {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  ws = new WebSocket(`${proto}//${location.host}/ws/terminal`);
+  ws.onopen = () => {};
+  ws.onclose = () => { dot.classList.remove('on'); setTimeout(connect, 1500); };
+  ws.onmessage = ev => {
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch { return; }
+    handle(msg.type, msg.payload);
+  };
+}
+
+function send(type, payload = {}) {
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type, payload }));
+}
+
+function handle(type, payload) {
+  switch (type) {
+    case 'snapshot':
+      dot.classList.toggle('on', !!payload.connected);
+      logsEl.innerHTML = '';
+      for (const entry of payload.logs || []) appendLog(entry.level, entry.message, entry.time);
+      if (payload.state) renderState(payload.state);
+      break;
+    case 'log':
+      appendLog(payload.level, payload.message, payload.time);
+      break;
+    case 'logsClear':
+      logsEl.innerHTML = '';
+      break;
+    case 'stateUpdate':
+      dot.classList.add('on');
+      renderState(payload);
+      break;
+    case 'answer':
+      appendLog('assistant', `AWS agent: ${payload.text}`);
+      break;
+    case 'plan':
+      activePlan = payload;
+      renderPlan(payload);
+      break;
+    case 'questions':
+      renderQuestions(payload);
+      break;
+    case 'done':
+      appendLog('ok', payload.message || 'Execution finished.');
+      break;
+    case 'error':
+      appendLog('error', payload.message || 'Error');
+      break;
+    default:
+      break;
+  }
+}
+
+function appendLog(level, message, time) {
+  if (level === 'debug' || level === 'internal') return;
+  const text = String(message || '');
+  if (/^(model:|docs:|cost:|warn: model|planning failed|new request:|user answers:)/i.test(text)) return;
+  const div = document.createElement('div');
+  div.className = `line ${level || 'info'}`;
+  const t = document.createElement('span');
+  t.className = 'time';
+  t.textContent = time ? time.slice(11, 19) : new Date().toTimeString().slice(0, 8);
+  div.append(t, document.createTextNode(text));
+  logsEl.appendChild(div);
+  logsEl.parentElement.scrollTop = logsEl.parentElement.scrollHeight;
+}
+
+function renderState(state) {
+  // The console region is pinned in the header. State refreshes must not spam
+  // the log with resource lists; only user messages and AWS-visible events go there.
+  if (state?.region) regionEl.textContent = `Region: ${state.region}`;
+}
+
+function card(title, text) {
+  const el = document.createElement('div');
+  el.className = 'card';
+  const h = document.createElement('h2');
+  h.textContent = title;
+  const pre = document.createElement('pre');
+  pre.textContent = text;
+  el.append(h, pre);
+  cardsEl.appendChild(el);
+  return el;
+}
+
+function renderPlan(plan) {
+  const hasDestructive = plan.steps.some(s => s.risk === 'destructive');
+  const needsApproval = plan.steps.some(s => s.approvalRequired || s.risk === 'destructive');
+  const text = [
+    `Goal: ${plan.request}`,
+    `Plan: ${plan.summary}`,
+    `Why: ${plan.why}`,
+    `Cost: $${plan.cost.min}–$${plan.cost.max}/month`,
+    ...(hasDestructive ? ['⚠ This plan includes destructive steps.'] : []),
+    ...(plan.costVerified?.lines?.length
+      ? [`Verified: ${plan.costVerified.lines.map(l => `${l.service} ${l.item} $${l.monthly}/mo`).join(' · ')}`]
+      : []),
+    'Steps:',
+    ...plan.steps.map((s, i) => `  ${i + 1}. ${s.label}${s.risk && s.risk !== 'read' ? ` [${s.risk}]` : ''}`)
+  ].join('\n');
+  const title = plan.autoExecute
+    ? 'Executing now'
+    : needsApproval
+      ? 'Plan — approval required'
+      : 'Plan — awaiting approval';
+  const el = card(title, text);
+  const row = document.createElement('div');
+  row.className = 'row';
+  if (plan.autoExecute) {
+    appendLog('ok', 'AWS agent: I’m carrying out this change now.');
+    return el;
+  }
+  const approve = document.createElement('button');
+  approve.className = 'primary';
+  approve.textContent = 'Approve & execute';
+  approve.onclick = () => { send('approve', { id: plan.id, approved: true }); el.remove(); activePlan = null; };
+  const decline = document.createElement('button');
+  decline.className = 'danger';
+  decline.textContent = 'Not yet — ask me';
+  decline.onclick = () => { send('approve', { id: plan.id, approved: false }); el.remove(); };
+  row.append(approve, decline);
+  el.appendChild(row);
+}
+
+function renderQuestions(plan) {
+  if (!plan?.questions?.length) return;
+  const el = card(`Clarifying questions — ${plan.id}`, plan.questions.map((q, i) => `${i + 1}. ${q}`).join('\n'));
+  const row = document.createElement('div');
+  row.className = 'row';
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.placeholder = 'Answer all questions in one sentence…';
+  const submit = document.createElement('button');
+  submit.className = 'primary';
+  submit.textContent = 'Send answers';
+  submit.onclick = () => {
+    if (!input.value.trim()) return;
+    send('approve', { id: plan.id, approved: true, answers: input.value.trim() });
+    el.remove();
+  };
+  input.onkeydown = e => { if (e.key === 'Enter') submit.click(); };
+  row.append(input, submit);
+  el.appendChild(row);
+}
+
+async function loadModels() {
+  try {
+    const res = await fetch('/api/models');
+    const data = await res.json();
+    modelCatalog = data.models || [];
+    modelBtn.dataset.selected = data.selected;
+    modelBtn.dataset.gateway = data.gateway || '';
+    modelBtn.textContent = `Model: ${shortModel(data.selected)}`;
+    modelBtn.title = 'Change model — OpenCode Zen';
+    modelStatus.textContent = `opencode · ${data.catalog} · ${modelCatalog.length} models`;
+    highlightIndex = 0;
+    renderModelList();
+  } catch (err) {
+    appendLog('error', `Model catalog unavailable: ${err.message}`);
+  }
+}
+
+function gatewayLabel(gateway) {
+  if (gateway === 'zen-direct') return 'Zen direct API';
+  if (gateway === 'opencode-client') return 'official OpenCode client (no Go)';
+  if (gateway === 'openai-compatible') return 'OpenAI-compatible';
+  return gateway || 'Zen';
+}
+
+function shortModel(id) {
+  return String(id || '').replace(/^(opencode|zen)\//, '');
+}
+
+function renderModelList() {
+  const query = modelSearch.value.trim().toLowerCase();
+  modelList.innerHTML = '';
+  visibleModels = modelCatalog.filter(m =>
+    !query || m.name.toLowerCase().includes(query) || m.id.toLowerCase().includes(query)
+  );
+  highlightIndex = Math.max(0, Math.min(highlightIndex, visibleModels.length - 1));
+
+  if (!visibleModels.length) {
+    const empty = document.createElement('div');
+    empty.className = 'model-meta';
+    empty.textContent = 'No matching models.';
+    modelList.appendChild(empty);
+    return;
+  }
+
+  const groups = new Map();
+  visibleModels.forEach((model, index) => {
+    const section = model.section || 'opencode';
+    if (!groups.has(section)) groups.set(section, []);
+    groups.get(section).push([model, index]);
+  });
+
+  for (const [section, items] of groups) {
+    const header = document.createElement('div');
+    header.className = 'model-section';
+    header.textContent = section;
+    modelList.appendChild(header);
+
+    for (const [model, index] of items) {
+      const selected = model.id === modelBtn.dataset.selected;
+      const row = document.createElement('div');
+      row.className = `model-item${selected ? ' selected' : ''}${index === highlightIndex ? ' active' : ''}`;
+      row.dataset.index = String(index);
+      row.onmouseenter = () => { highlightIndex = index; updateHighlight(); };
+      row.onclick = () => selectModel(model);
+
+      const main = document.createElement('div');
+      main.className = 'model-main';
+      const name = document.createElement('div');
+      name.className = 'model-name';
+      name.textContent = model.name;
+      const meta = document.createElement('div');
+      meta.className = 'model-meta';
+      meta.textContent = `${model.id}${model.context ? ` · ${Math.round(model.context / 1000)}k ctx` : ''}`;
+      main.append(name, meta);
+
+      const badge = document.createElement('span');
+      badge.className = `badge${selected ? ' current' : model.free ? ' free' : ''}`;
+      badge.textContent = selected ? 'CURRENT' : model.free ? 'FREE' : 'PAID';
+      row.append(main, badge);
+      modelList.appendChild(row);
+    }
+  }
+}
+
+function updateHighlight() {
+  for (const row of modelList.querySelectorAll('.model-item')) {
+    row.classList.toggle('active', Number(row.dataset.index) === highlightIndex);
+  }
+  const active = modelList.querySelector('.model-item.active');
+  active?.scrollIntoView({ block: 'nearest' });
+}
+
+function moveHighlight(delta) {
+  if (!visibleModels.length) return;
+  highlightIndex = (highlightIndex + delta + visibleModels.length) % visibleModels.length;
+  updateHighlight();
+}
+
+async function selectModel(model) {
+  modelBtn.textContent = `Model: ${shortModel(model.id)}…`;
+  modelMenu.classList.add('hidden');
+  try {
+    const res = await fetch('/api/model/select', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: model.id })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Selection failed');
+    modelBtn.dataset.selected = data.selected;
+    modelBtn.dataset.gateway = data.gateway || '';
+    modelBtn.textContent = `Model: ${shortModel(data.selected)}`;
+    modelBtn.title = `Change model — OpenCode Zen`;
+  } catch (err) {
+    appendLog('error', `Could not select model: ${err.message}`);
+    loadModels();
+  }
+}
+
+function submitTask() {
+  const prompt = taskEl.value.trim();
+  if (!prompt) return;
+  taskEl.value = '';
+  appendLog('you', `You: ${prompt}`);
+  send('task', { prompt });
+}
+
+sendBtn.onclick = submitTask;
+taskEl.onkeydown = e => { if (e.key === 'Enter') submitTask(); };
+refreshBtn.onclick = () => send('refreshState', {});
+modelBtn.onclick = () => {
+  modelMenu.classList.toggle('hidden');
+  if (!modelMenu.classList.contains('hidden')) {
+    highlightIndex = Math.max(0, visibleModels.findIndex(m => m.id === modelBtn.dataset.selected));
+    renderModelList();
+    modelSearch.focus();
+  }
+};
+modelSearch.oninput = () => { highlightIndex = 0; renderModelList(); };
+modelSearch.onkeydown = ev => {
+  if (ev.key === 'ArrowDown') { ev.preventDefault(); moveHighlight(1); }
+  else if (ev.key === 'ArrowUp') { ev.preventDefault(); moveHighlight(-1); }
+  else if (ev.key === 'Enter') { ev.preventDefault(); if (visibleModels[highlightIndex]) selectModel(visibleModels[highlightIndex]); }
+  else if (ev.key === 'Escape') { ev.preventDefault(); modelMenu.classList.add('hidden'); }
+};
+document.addEventListener('keydown', ev => {
+  if (ev.key === 'Escape' && !modelMenu.classList.contains('hidden')) modelMenu.classList.add('hidden');
+});
+document.addEventListener('click', ev => {
+  if (!modelMenu.contains(ev.target) && ev.target !== modelBtn) modelMenu.classList.add('hidden');
+});
+connect();
+loadModels();

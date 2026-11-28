@@ -1,0 +1,19 @@
+{
+  "name": "aws-cloud-engineer-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Browser-native AWS cloud engineer agent with approval-gated execution",
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js",
+    "terminal": "node server/open-terminal.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT"
+}

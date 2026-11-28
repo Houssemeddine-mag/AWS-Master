@@ -1,0 +1,64 @@
+import { listActions, getAction, renderCommands } from '../server/actions/registry.js';
+
+const ALLOWED_COMMANDS = new Set([
+  'ping', 'scan', 'getState', 'click', 'type', 'scroll',
+  'screenshot', 'waitFor', 'assert', 'navigate'
+]);
+const ALLOWED_RISKS = new Set(['read', 'create', 'config', 'destructive']);
+const seen = new Set();
+
+for (const meta of listActions()) {
+  if (seen.has(meta.id)) throw new Error(`Duplicate action id: ${meta.id}`);
+  seen.add(meta.id);
+
+  const full = getAction(meta.id);
+  if (!full) throw new Error(`getAction failed for ${meta.id}`);
+  if (!full.service || !full.label) throw new Error(`Action ${meta.id} missing metadata`);
+  if (!ALLOWED_RISKS.has(full.risk)) throw new Error(`Action ${meta.id} has unknown risk ${full.risk}`);
+  if (full.risk === 'destructive' && !full.approvalRequired) {
+    throw new Error(`Destructive action ${meta.id} must require approval`);
+  }
+  if (!Array.isArray(full.commands) || !full.commands.length) {
+    throw new Error(`Action ${meta.id} has no browser commands`);
+  }
+  if (!Array.isArray(full.requiredParams)) throw new Error(`Action ${meta.id} missing requiredParams`);
+
+  for (const command of full.commands) {
+    if (!ALLOWED_COMMANDS.has(command.action)) {
+      throw new Error(`Action ${meta.id} uses unsupported command ${command.action}`);
+    }
+    if (!command.params || typeof command.params !== 'object' || Array.isArray(command.params)) {
+      throw new Error(`Action ${meta.id} command has invalid params`);
+    }
+    if (Array.isArray(command.params.candidates) && command.params.candidates.some(item => !item || typeof item !== 'string')) {
+      throw new Error(`Action ${meta.id} has an empty click candidate`);
+    }
+  }
+
+  // Every template placeholder must have a safe default, even when the model
+  // omits an optional parameter. Required parameters are validated separately.
+  const defaultRendered = JSON.stringify(renderCommands(full, {}));
+  if (defaultRendered.includes('{{')) {
+    throw new Error(`Action ${meta.id} has a placeholder without a default: ${defaultRendered}`);
+  }
+
+  // Every required parameter must actually appear in the rendered commands.
+  const probes = {};
+  for (const param of full.requiredParams) probes[param] = `probe-${param}`;
+  const probeRendered = JSON.stringify(renderCommands(full, probes));
+  for (const param of full.requiredParams) {
+    if (!probeRendered.includes(probes[param])) {
+      throw new Error(`Action ${meta.id} requires ${param} but never uses it`);
+    }
+  }
+}
+
+if (listActions().length < 30) throw new Error('Expected an expanded action catalog');
+if (!getAction('ec2.instance.start') || !getAction('dynamodb.table.create') || !getAction('cloudwatch.alarm.create')) {
+  throw new Error('Core new adapters are missing');
+}
+
+console.log(`[actions] ${listActions().length} adapters validated PASS`);
+console.log('[actions] supported browser commands + template defaults PASS');
+console.log('[actions] destructive actions require explicit approval PASS');
+console.log('[actions] ALL PASS');

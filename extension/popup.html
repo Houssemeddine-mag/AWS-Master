@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  body { width: 250px; font: 13px system-ui; margin: 0; padding: 12px; }
+  h1 { font-size: 14px; margin: 0 0 10px; }
+  #status { color: #64748b; margin-bottom: 10px; }
+  button { display: block; width: 100%; margin: 6px 0; padding: 8px; border: 1px solid #cbd5e1; border-radius: 6px; background: #f8fafc; cursor: pointer; }
+  button:hover { background: #e2e8f0; }
+  pre { white-space: pre-wrap; word-break: break-all; font-size: 11px; max-height: 140px; overflow: auto; background: #f1f5f9; padding: 8px; border-radius: 6px; }
+</style>
+</head>
+<body>
+  <h1>AWS Cloud Engineer</h1>
+  <div id="status">Checking…</div>
+  <button id="scan">Scan all tabs for AWS</button>
+  <button id="attach">Attach active AWS tab</button>
+  <button id="state">Read page state</button>
+  <button id="terminal">Open log terminal</button>
+  <pre id="out"></pre>
+  <script src="popup.js"></script>
+</body>
+</html>

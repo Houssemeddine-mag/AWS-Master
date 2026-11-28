@@ -1,0 +1,60 @@
+{
+  "check ec2 instances": {
+    "mode": "answer",
+    "answer": "You have 1 EC2 instance in us-east-1, account 1234••••9012:\nEC2 instances: i-0abc1234def56789 — active\nI read this directly from the AWS console page; no changes were made.",
+    "readOnly": true,
+    "serviceFocus": "ec2",
+    "consoleTarget": null,
+    "questions": []
+  },
+  "what is the state of my ec2 instances": {
+    "mode": "answer",
+    "answer": "You have 1 EC2 instance in us-east-1, account 1234••••9012:\nEC2 instances: i-0abc1234def56789 — active\nI read this directly from the AWS console page; no changes were made.",
+    "readOnly": true,
+    "serviceFocus": "ec2",
+    "consoleTarget": null,
+    "questions": []
+  },
+  "small webhook API with low traffic in us-east-1, budget 10 dollars": {
+    "mode": "plan",
+    "readOnly": false,
+    "serviceFocus": "lambda",
+    "consoleTarget": null,
+    "questions": [],
+    "plan": {
+      "summary": "Lambda + API Gateway instead of a running EC2 instance.",
+      "why": "You pay per request and per millisecond, not for idle server time.",
+      "matchedRule": "small-api",
+      "budgetUsd": 10,
+      "cost": { "min": 0, "max": 2, "unit": "USD/month at low traffic" },
+      "steps": [
+        { "label": "Check existing Lambda functions", "actionId": "state.inspect" },
+        { "label": "Create least-privilege IAM role", "actionId": "iam.role.create", "params": { "roleName": "agent-lambda-role" } },
+        { "label": "Create Lambda function", "actionId": "lambda.function.create", "params": { "functionName": "agent-function" } },
+        { "label": "Add API Gateway trigger", "actionId": "lambda.trigger.add" },
+        { "label": "Set budget alert", "actionId": "billing.alarm.create", "params": { "budgetName": "agent-lambda-cap", "amount": "2" } }
+      ]
+    }
+  },
+  "enable versioning on my S3 bucket": {
+    "mode": "plan",
+    "readOnly": false,
+    "serviceFocus": "s3",
+    "consoleTarget": null,
+    "questions": [],
+    "plan": {
+      "summary": "Enable versioning on the existing bucket.",
+      "why": "Versioning protects against accidental overwrites with no request charge for the setting itself.",
+      "matchedRule": "custom",
+      "cost": { "min": 0, "max": 0, "unit": "USD/month" },
+      "budgetUsd": 10,
+      "steps": [
+        {
+          "label": "Enable S3 bucket versioning",
+          "actionId": "s3.bucket.versioning.enable",
+          "params": { "bucketName": "demo-bucket" }
+        }
+      ]
+    }
+  }
+}

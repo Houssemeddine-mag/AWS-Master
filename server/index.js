@@ -1,0 +1,463 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { WebSocketServer } from 'ws';
+import { loadConfig, paths, saveLocalConfig } from './config.js';
+import { Bridge } from './bridge.js';
+import { createPlan } from './planner.js';
+import { interpretPrompt } from './intent.js';
+import { executePlan } from './executor.js';
+import { listActions, getAction } from './actions/registry.js';
+import { ensureDocsFresh, enrichPlan, searchDocs, docsStats, recentUpdates } from './docs/index.js';
+import { verifyPlanCost } from './cost/verify.js';
+import { isModelConfigured, opencodeServiceUrl, modelGatewayAsync, resolveZenApiKey } from './model.js';
+import { consoleTargetForDecision, formatAnswer } from './conversation.js';
+import { listZenModels, isZenModel, ZEN_MODELS_URL, ZEN_CHAT_URL, ZEN_API_BASE, assertZenUrl } from './zen.js';
+
+const cfg = loadConfig();
+const bridge = new Bridge({ maxLogLines: cfg.observer.maxLogLines });
+const plans = new Map();
+const silentLogger = () => {};
+const internalLogger = message => bridge.debug('internal', message);
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+let lastStateLog = '';
+let latestPlanId = null;
+const APPROVAL_WORDS = new Set([
+  'yes', 'ok', 'okay', 'approve', 'approved', 'go ahead', 'do it', 'execute', 'confirm'
+]);
+
+const STATIC = {
+  '/terminal': { file: 'terminal.html', type: 'text/html; charset=utf-8' },
+  '/terminal.js': { file: 'terminal.js', type: 'text/javascript; charset=utf-8' }
+};
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://${cfg.host}:${cfg.port}`);
+
+  if (req.method === 'GET' && url.pathname === '/health') {
+    return json(res, 200, {
+      ok: true,
+      browserConnected: !!bridge.extension,
+      browserTabId: bridge.browserTab?.tabId ?? null,
+      browserTabUrl: bridge.browserTab?.url || bridge.state?.url || null,
+      region: bridge.state?.region || null,
+      resources: bridge.state?.resources?.length || 0,
+      uptimeSec: Math.round(process.uptime())
+    });
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/state') {
+    return json(res, 200, bridge.state || { message: 'No state yet' });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/state/refresh') {
+    try {
+      const state = await bridge.request('getState', {}, 15000);
+      bridge.setState(state);
+      return json(res, 200, state);
+    } catch (err) {
+      return json(res, 503, { error: err.message });
+    }
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/browser/status') {
+    return json(res, 200, {
+      connected: Boolean(bridge.extension),
+      tab: bridge.browserTab || null,
+      state: bridge.state
+        ? {
+            url: bridge.state.url,
+            title: bridge.state.title,
+            service: bridge.state.service,
+            region: bridge.state.region,
+            account: bridge.state.account,
+            resources: (bridge.state.resources || []).length,
+            ts: bridge.state.ts
+          }
+        : null
+    });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/browser/scan') {
+    try {
+      const result = await bridge.request('scan', {}, 15000);
+      return json(res, result?.ok === false ? 404 : 200, { ok: Boolean(result?.ok), ...result });
+    } catch (err) {
+      return json(res, 503, { ok: false, error: err.message });
+    }
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/logs') {
+    return json(res, 200, bridge.recentLogs(Number(url.searchParams.get('n')) || 100));
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/logs/clear') {
+    bridge.clearLogs();
+    return json(res, 200, { ok: true });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/open-terminal') {
+    import('./open-terminal.js').then(() => json(res, 200, { ok: true })).catch(err => json(res, 500, { error: err.message }));
+    return;
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/actions') {
+    return json(res, 200, listActions());
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/docs/search') {
+    const query = url.searchParams.get('q') || '';
+    return json(res, 200, searchDocs(cfg, query, Number(url.searchParams.get('k')) || 5));
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/docs/updates') {
+    return json(res, 200, recentUpdates(cfg, Number(url.searchParams.get('n')) || 10));
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/docs/stats') {
+    return json(res, 200, docsStats(cfg));
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/docs/refresh') {
+    ensureDocsFresh(cfg, { force: true, logger: internalLogger })
+      .then(result => json(res, 200, result))
+      .catch(err => json(res, 500, { error: err.message }));
+    return;
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/cost') {
+    const plan = plans.get(url.searchParams.get('id'));
+    if (!plan) return json(res, 404, { error: 'Unknown plan' });
+    return json(res, 200, plan.costVerified || { status: 'unavailable' });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/cost/verify') {
+    let body;
+    try { body = await readBody(req); } catch { return json(res, 400, { error: 'Invalid JSON body' }); }
+    const plan = plans.get(body?.id);
+    if (!plan) return json(res, 404, { error: 'Unknown plan' });
+    await verifyPlanCost(cfg, plan, internalLogger);
+    return json(res, 200, plan.costVerified);
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/models') {
+    const models = await listZenModels(cfg);
+    const key = await resolveZenApiKey(cfg);
+    return json(res, 200, {
+      catalog: 'OpenCode Zen',
+      catalogUrl: ZEN_MODELS_URL,
+      inferenceUrl: assertZenUrl(ZEN_CHAT_URL),
+      gateway: await modelGatewayAsync(cfg),
+      keyConfigured: Boolean(key),
+      configured: isModelConfigured(cfg),
+      selected: cfg.model.model,
+      models
+    });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/model/select') {
+    let body;
+    try { body = await readBody(req); } catch { return json(res, 400, { error: 'Invalid JSON body' }); }
+    const selected = String(body?.model || '').trim();
+    if (!selected) return json(res, 400, { error: 'model is required' });
+
+    const models = await listZenModels(cfg);
+    if (!models.some(m => m.id === selected) && !isZenModel(selected)) {
+      return json(res, 400, { error: 'Model is not in the OpenCode Zen catalog' });
+    }
+
+    cfg.model.model = selected;
+    cfg.model.provider = 'opencode-zen';
+    cfg.model.baseUrl = ZEN_API_BASE;
+    cfg.model.apiKeyEnv = 'OPENCODE_API_KEY';
+    saveLocalConfig({
+      model: { provider: 'opencode-zen', model: selected, baseUrl: ZEN_API_BASE, apiKeyEnv: 'OPENCODE_API_KEY' }
+    });
+    return json(res, 200, { ok: true, selected, catalog: 'zen', gateway: await modelGatewayAsync(cfg) });
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/model/status') {
+    const gateway = await modelGatewayAsync(cfg);
+    const key = await resolveZenApiKey(cfg);
+    return json(res, 200, {
+      configured: isModelConfigured(cfg),
+      planningEnabled: cfg.model.planningEnabled,
+      provider: cfg.model.provider,
+      catalog: 'zen',
+      gateway,
+      keyConfigured: Boolean(key),
+      inferenceUrl: assertZenUrl(ZEN_CHAT_URL),
+      model: cfg.model.model,
+      serviceUrl: gateway === 'opencode-client' ? opencodeServiceUrl() : null,
+      active: isModelConfigured(cfg) && cfg.model.planningEnabled
+    });
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/config') {
+    return json(res, 200, {
+      host: cfg.host,
+      port: cfg.port,
+      observerIntervalMs: cfg.observer.intervalMs,
+      spendCapUsdPerPlan: cfg.approval.spendCapUsdPerPlan,
+      model: cfg.model.provider
+    });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/task') {
+    let body;
+    try { body = await readBody(req); } catch { return json(res, 400, { error: 'Invalid JSON body' }); }
+    if (!body?.prompt) return json(res, 400, { error: 'prompt is required' });
+    return json(res, 200, await handlePrompt(body.prompt));
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/approve') {
+    let body;
+    try { body = await readBody(req); } catch { return json(res, 400, { error: 'Invalid JSON body' }); }
+    const outcome = await approvePlan(body?.id, body || {});
+    return json(res, outcome.statusCode, outcome.data);
+  }
+
+  if (req.method === 'GET' && STATIC[url.pathname]) {
+    const item = STATIC[url.pathname];
+    const file = path.join(import.meta.dirname, item.file);
+    if (!fs.existsSync(file)) return json(res, 404, { error: 'Not found' });
+    res.writeHead(200, { 'content-type': item.type, 'cache-control': 'no-store' });
+    return res.end(fs.readFileSync(file));
+  }
+
+  return json(res, 404, { error: 'Not found' });
+});
+
+const wss = new WebSocketServer({ noServer: true });
+server.on('upgrade', (req, socket, head) => {
+  const url = new URL(req.url, `http://${cfg.host}:${cfg.port}`);
+  const role = url.pathname === '/ws/extension' ? 'extension' : url.pathname === '/ws/terminal' ? 'terminal' : null;
+  if (!role) return socket.destroy();
+  wss.handleUpgrade(req, socket, head, ws => {
+    if (role === 'extension') bridge.addExtension(ws);
+    else bridge.addTerminal(ws);
+
+    ws.on('message', raw => bridge.handleMessage(role, ws, raw));
+    ws.on('close', () => bridge.removeSocket(ws));
+    ws.on('error', () => bridge.removeSocket(ws));
+  });
+});
+
+bridge.on('state', state => {
+  const resources = state?.resources || [];
+  const signature = `${state?.service || 'aws'}|${state?.region || '?'}|${resources.length}`;
+  if (signature === lastStateLog) return;
+  lastStateLog = signature;
+  bridge.log('aws', `AWS state: ${state?.service || 'aws'} · ${state?.region || 'region?'} · ${resources.length} active resource(s).`);
+});
+
+bridge.on('terminal-message', (ws, msg) => {
+  switch (msg.type) {
+    case 'task': {
+      const prompt = String(msg.payload?.prompt || '').trim();
+      if (!prompt) return;
+      handlePrompt(prompt).catch(err => bridge.broadcastTerminal('error', { message: err.message }));
+      break;
+    }
+    case 'approve':
+      fetch(`http://${cfg.host}:${cfg.port}/api/approve`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(msg.payload || {})
+      }).catch(err => bridge.log('error', err.message));
+      break;
+    case 'refreshState':
+      refreshState();
+      break;
+    default:
+      break;
+  }
+});
+
+async function refreshState() {
+  try {
+    bridge.setState(await bridge.request('getState', {}, 15000));
+  } catch {
+    // No attached tab yet — the next scan will retry.
+  }
+}
+
+server.listen(cfg.port, cfg.host, () => {
+  console.log(`AWS Engineer backend: http://${cfg.host}:${cfg.port}`);
+  console.log(`Log terminal:         http://${cfg.host}:${cfg.port}/terminal`);
+  if (process.argv.includes('--terminal')) {
+    import('./open-terminal.js').catch(() => {});
+  }
+  ensureDocsFresh(cfg, { logger: internalLogger }).catch(err => {
+    internalLogger(`docs index not ready: ${err.message}`);
+  });
+});
+
+setInterval(refreshState, cfg.observer.intervalMs);
+setInterval(() => {
+  ensureDocsFresh(cfg, { logger: internalLogger }).catch(() => {});
+}, cfg.docs.refreshHours * 3600000);
+
+async function preparePlan(prompt, decision, state) {
+  let plan = createPlan(prompt, decision, state);
+  plan = await enrichPlan(cfg, plan, internalLogger);
+  plan = await verifyPlanCost(cfg, plan, internalLogger);
+  return plan;
+}
+
+async function navigateForDecision(decision) {
+  if (!bridge.extension) return false;
+  const target = consoleTargetForDecision(decision, bridge.state);
+  if (!target) return false;
+
+  try {
+    await bridge.request('navigate', { url: target.url }, 10000);
+    if (target.waitText) {
+      try {
+        await bridge.request('waitFor', { text: target.waitText, timeoutMs: 12000 }, 14000);
+      } catch { /* an empty table is still a valid state */ }
+    }
+    for (let attempt = 0; attempt < 8; attempt++) {
+      await refreshState();
+      if ((bridge.state?.resources || []).length) break;
+      await wait(500);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function sendAnswer(prompt, text) {
+  const answer = { id: `answer-${Date.now()}`, type: 'answer', prompt, text };
+  bridge.broadcastTerminal('answer', answer);
+  return answer;
+}
+
+function sendModelFailure(prompt, err) {
+  const detail = String(err?.message || err || 'model unavailable');
+  return sendAnswer(
+    prompt,
+    `I can’t interpret that safely right now because the model is unavailable: ${detail} I did not change anything.`
+  );
+}
+
+async function approvePlan(id, body = {}) {
+  const plan = plans.get(id);
+  if (!plan) return { statusCode: 404, data: { error: 'Unknown plan' } };
+
+  if (body.answers) {
+    plan.answers = body.answers;
+    plan.questions = [];
+    plan.status = 'ready';
+    bridge.broadcastTerminal('plan', plan);
+    return { statusCode: 200, data: { ok: true, awaiting: 'approval' } };
+  }
+
+  if (!body.approved) {
+    plan.status = 'declined';
+    const text = 'Okay, I stopped. No changes were made.';
+    bridge.broadcastTerminal('answer', { id: `answer-${Date.now()}`, prompt: 'decline', text });
+    return { statusCode: 200, data: { ok: true, awaiting: 'input' } };
+  }
+
+  const cap = plan.budgetUsd || cfg.approval.spendCapUsdPerPlan;
+  if (plan.cost.max > cap && !plan.budgetOverride) {
+    plan.questions.push(`Verified cost $${plan.cost.max}/mo exceeds your $${cap} cap. Say “go ahead with ${cap + 5}” or request a cheaper design.`);
+    plan.budgetOverride = true;
+    bridge.broadcastTerminal('questions', plan);
+    return { statusCode: 200, data: { ok: true, awaiting: 'questions' } };
+  }
+
+  plan.status = 'approved';
+  // Destructive actions stay blocked until this explicit approval point.
+  plan.allowDestructive = true;
+  bridge.log('ok', 'Executing approved AWS changes.');
+  const result = await executePlan(plan, bridge, cfg);
+  const message = result.ok
+    ? `Done — ${result.results.length} action(s) completed.`
+    : `Stopped at step ${result.failedStep}: ${result.reason}`;
+  bridge.broadcastTerminal(result.ok ? 'done' : 'error', { message, result });
+  return { statusCode: result.ok ? 200 : 500, data: { ok: result.ok, status: plan.status, result } };
+}
+
+async function handlePrompt(prompt) {
+  const normalized = String(prompt || '').trim().toLowerCase();
+  if (APPROVAL_WORDS.has(normalized)) {
+    if (!latestPlanId || !plans.has(latestPlanId)) {
+      return sendAnswer(prompt, 'There is no pending plan to approve. Tell me what you want to change in AWS first.');
+    }
+    const approvedId = latestPlanId;
+    latestPlanId = null;
+    const outcome = await approvePlan(approvedId, { approved: true });
+    return outcome.data;
+  }
+
+  if (bridge.extension) await refreshState();
+
+  let decision;
+  try {
+    decision = await interpretPrompt({ cfg, prompt, state: bridge.state, logger: internalLogger });
+  } catch (err) {
+    return sendModelFailure(prompt, err);
+  }
+
+  if (decision.consoleTarget) {
+    const navigated = await navigateForDecision(decision);
+    if (navigated) {
+      const hint = decision.mode === 'plan' ? 'plan' : 'answer';
+      try {
+        decision = await interpretPrompt({ cfg, prompt, state: bridge.state, logger: internalLogger, modeHint: hint });
+      } catch (err) {
+        return sendModelFailure(prompt, err);
+      }
+    }
+  }
+
+  if (decision.mode === 'answer' || decision.mode === 'clarify') {
+    const text = formatAnswer(decision, bridge.state, { connected: Boolean(bridge.extension) });
+    if (decision.questions?.length && !decision.answer) {
+      const questionCard = { ...decision, id: `questions-${Date.now()}`, mode: 'clarify' };
+      bridge.broadcastTerminal('questions', questionCard);
+    }
+    return sendAnswer(prompt, text);
+  }
+
+  const plan = await preparePlan(prompt, decision, bridge.state);
+  plans.set(plan.id, plan);
+  latestPlanId = plan.id;
+
+  const cap = plan.budgetUsd || cfg.approval.spendCapUsdPerPlan;
+  const needsApproval = plan.steps.some(step => {
+    const registered = getAction(step.actionId);
+    return registered?.risk === 'destructive' || registered?.approvalRequired === true;
+  });
+  if (plan.autoExecute && !needsApproval && plan.cost.max <= cap) {
+    bridge.broadcastTerminal('plan', { ...plan, autoExecute: true });
+    const outcome = await approvePlan(plan.id, { approved: true });
+    return outcome.data;
+  }
+
+  bridge.broadcastTerminal('plan', plan);
+  return plan;
+}
+
+function json(res, status, data) {
+  const body = JSON.stringify(data, null, 2);
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+  res.end(body);
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let raw = '';
+    req.on('data', chunk => {
+      raw += chunk;
+      if (raw.length > 200000) req.destroy();
+    });
+    req.on('end', () => {
+      try { resolve(raw ? JSON.parse(raw) : {}); } catch (err) { reject(err); }
+    });
+    req.on('error', reject);
+  });
+}
