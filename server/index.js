@@ -17,6 +17,7 @@ import {
   listOpenRouterModels,
   openRouterCatalogError,
   openrouterApiKey,
+  assertApiKey,
   isOpenRouterModel,
   defaultOpenRouterModel,
   OPENROUTER_MODELS_URL,
@@ -200,8 +201,17 @@ const server = http.createServer(async (req, res) => {
 
     if (provider === 'openrouter') {
       if (typeof body?.apiKey === 'string') {
-        cfg.model.openrouterApiKey = body.apiKey.trim();
-        patch.model.openrouterApiKey = cfg.model.openrouterApiKey;
+        if (!body.apiKey.trim()) {
+          cfg.model.openrouterApiKey = '';
+          patch.model.openrouterApiKey = '';
+        } else {
+          try {
+            cfg.model.openrouterApiKey = assertApiKey(body.apiKey);
+          } catch (err) {
+            return json(res, 400, { error: err.message });
+          }
+          patch.model.openrouterApiKey = cfg.model.openrouterApiKey;
+        }
       }
       const catalog = await listOpenRouterModels(cfg);
       let selected = String(body?.model || '').trim();

@@ -532,17 +532,25 @@ async function streamCompletion(cfg, { messages, tools, onDelta, signal, model }
 
   const timed = withTimeout(signal, cfg.model.timeoutMs || 60000);
   try {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        model: requestModel,
-        messages,
-        ...(tools?.length ? { tools, tool_choice: 'auto' } : {}),
-        stream: true
-      }),
-      signal: timed.signal
-    });
+    let res;
+    try {
+      res = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model: requestModel,
+          messages,
+          ...(tools?.length ? { tools, tool_choice: 'auto' } : {}),
+          stream: true
+        }),
+        signal: timed.signal
+      });
+    } catch (err) {
+      if (/ByteString|greater than 255/i.test(err?.message || '')) {
+        throw new Error('Model request header contains invalid characters. Paste the raw OpenRouter key without smart quotes.');
+      }
+      throw err;
+    }
 
     if (!res.ok || !res.body) throw new Error(`Model API ${res.status}: ${(await res.text()).slice(0, 300)}`);
 

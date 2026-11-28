@@ -8,7 +8,10 @@ import { chatWithTools } from '../server/model.js';
 import {
   OPENROUTER_MODELS_URL,
   OPENROUTER_CHAT_URL,
-  resetOpenRouterCatalog
+  resetOpenRouterCatalog,
+  normalizeApiKey,
+  assertApiKey,
+  openRouterHeaders
 } from '../server/openrouter.js';
 
 const previousFetch = globalThis.fetch;
@@ -149,6 +152,31 @@ try {
     throw new Error('Chat was attempted without a key');
   }
   console.log('[model-openrouter] missing key fails safely PASS');
+
+  // Smart quotes from copy/paste must never reach a fetch header.
+  if (normalizeApiKey('\u2018sk-or-quoted-key\u2019') !== 'sk-or-quoted-key') {
+    throw new Error('Surrounding typographic quotes were not stripped');
+  }
+  const cleanHeaders = openRouterHeaders('\u2018sk-or-quoted-key\u2019');
+  if (cleanHeaders.authorization !== 'Bearer sk-or-quoted-key') {
+    throw new Error('Quoted key was not normalized for the authorization header');
+  }
+  for (const [name, value] of Object.entries(cleanHeaders)) {
+    if (/[^\x00-\xFF]/.test(value)) throw new Error(`Header ${name} is not a ByteString`);
+  }
+  let quoteError = '';
+  try { assertApiKey('sk-or-bad\u2019key'); } catch (err) { quoteError = err.message; }
+  if (!/invalid characters/i.test(quoteError)) throw new Error('Internal smart quote was not rejected clearly');
+  console.log('[model-openrouter] smart-quoted key normalized/rejected PASS');
+
+  process.env.OPENROUTER_API_KEY = '\u2018sk-or-env-key\u2019';
+  const quotedEnv = freshConfig();
+  quotedEnv.model.model = 'openrouter/fixture-vendor/alpha-text';
+  resetOpenRouterCatalog();
+  calls = [];
+  if (await ask(quotedEnv) !== reply) throw new Error('Unexpected reply from quoted env key path');
+  assertChatCall('sk-or-env-key', 'fixture-vendor/alpha-text', { expectCatalog: false });
+  console.log('[model-openrouter] quoted env key still sends clean bearer PASS');
   console.log('[model-openrouter] ALL PASS');
 } finally {
   globalThis.fetch = previousFetch;

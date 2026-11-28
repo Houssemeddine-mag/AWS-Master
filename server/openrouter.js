@@ -86,14 +86,36 @@ export function openRouterModelId(id) {
   return String(id || '').replace(/^openrouter\//i, '');
 }
 
+// Keys copied from chat/email often pick up typographic quotes or line breaks.
+// Header values must be ASCII ByteStrings, so normalize before sending.
+export function normalizeApiKey(value) {
+  return String(value ?? '')
+    .trim()
+    .replace(/^[\u2018\u2019\u201C\u201D"'`\s]+|[\u2018\u2019\u201C\u201D"'`\s]+$/g, '')
+    .replace(/\s+/g, '');
+}
+
+export function assertApiKey(value) {
+  const key = normalizeApiKey(value);
+  if (!key) throw new Error('OpenRouter API key is empty.');
+  if (!/^[A-Za-z0-9._-]+$/.test(key)) {
+    throw new Error(
+      'OpenRouter API key contains invalid characters (smart quotes or spaces). '
+      + 'Paste the raw key from https://openrouter.ai/keys.'
+    );
+  }
+  return key;
+}
+
 export function openrouterApiKey(cfg) {
-  return process.env.OPENROUTER_API_KEY || cfg?.model?.openrouterApiKey || null;
+  const raw = process.env.OPENROUTER_API_KEY || cfg?.model?.openrouterApiKey || null;
+  return raw ? normalizeApiKey(raw) : null;
 }
 
 export function openRouterHeaders(apiKey) {
   return {
     'content-type': 'application/json',
-    authorization: `Bearer ${apiKey}`,
+    authorization: `Bearer ${assertApiKey(apiKey)}`,
     'HTTP-Referer': 'http://127.0.0.1',
     'X-Title': 'AWS Cloud Engineer Agent'
   };
