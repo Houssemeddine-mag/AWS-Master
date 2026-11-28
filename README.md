@@ -74,9 +74,20 @@ Model-driven planning (OpenCode Zen):
 - Open the terminal and click **Model: …** in the header. Type to search, use ↑/↓ and Enter, and see FREE/PAID/CURRENT badges — the same flow as OpenCode’s `/models`. The choice persists in `config/local.json`.
 - If a model is unavailable or quota-limited, the agent tries other free Zen models, then the official OpenCode client. If all are unavailable, it says so plainly and changes nothing — it does not fall back to regex prompt guessing.
 - Override for one run with `$env:AGENT_MODEL = "opencode/deepseek-v4.1-flash-free"`.
-- Optional separate provider: `$env:OPENROUTER_API_KEY = "sk-or-..."` with `config/local.json` → `model.provider = "openrouter"`.
 
-A working LLM is required for prompt interpretation. When the connected provider is quota-limited, connect a Zen key or another allowed provider before asking the agent to act.
+### OpenRouter (works on any machine)
+
+If OpenCode V2 is not available, use OpenRouter instead. No OpenRouter model IDs are hardcoded in this repository — the picker fetches the full catalog live from `https://openrouter.ai/api/v1/models`.
+
+1. Open <http://127.0.0.1:8787/terminal> and click **Models…** in the header.
+2. Set **Provider** to **OpenRouter**.
+3. Paste your OpenRouter key into the **OpenRouter API key** field and click **Save key**. The key is stored only in the gitignored `config/local.json` (or use `$env:OPENROUTER_API_KEY = "sk-or-..."`) and is never returned to the browser.
+4. Search/select any model from the API catalog. The UI shows name, dynamic provider group, context size, and FREE/PAID/CURRENT badges.
+5. Chat requests go to `https://openrouter.ai/api/v1/chat/completions` with the bare API model ID; OpenCode Zen and the Go gateway are not contacted.
+
+The OpenRouter catalog is cached for one hour. If switching providers without choosing a model, the agent picks a tool-capable free model from the live catalog — nothing is guessed or hardcoded. OpenRouter usage is billed by OpenRouter; all local infrastructure remains free.
+
+A working LLM is required for prompt interpretation. When the connected provider is quota-limited, connect a Zen key or switch to another allowed provider before asking the agent to act.
 
 Open <http://127.0.0.1:8787/terminal> for the log terminal. To pop it open automatically:
 
@@ -130,6 +141,7 @@ node tests/probe-readstate.js
 node tests/opencode-safe-agent.js
 node tests/terminal.js
 node tests/model-zen.js
+node tests/model-openrouter.js
 node tests/opencode-live.js
 ```
 
@@ -157,5 +169,9 @@ curl "http://127.0.0.1:8787/api/cost?id=PLAN_ID"
 
 - `POST /api/task` — `{ "prompt": "..." }` → returns plan + cost estimate
 - `POST /api/approve` — `{ "id": "...", "approved": true, "answers": "..." }`
+- `GET /api/models` — model catalog for the active provider (Zen or OpenRouter)
+- `POST /api/model/config` — `{ "provider": "openrouter", "apiKey": "sk-or-..." }`; never returns the key
+- `POST /api/model/select` — `{ "provider": "openrouter", "model": "<API model ID>" }`
+- `GET /api/model/status` — active provider, gateway, and whether a key is configured
 - `GET /api/state` — latest browser state
 - `GET /api/logs` — simplified log lines

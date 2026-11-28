@@ -13,6 +13,17 @@ import { verifyPlanCost } from './cost/verify.js';
 import { isModelConfigured, opencodeServiceUrl, modelGatewayAsync, resolveZenApiKey, ensureOpencodeService, opencodeDiagnostics } from './model.js';
 import { consoleTargetForDecision, formatAnswer } from './conversation.js';
 import { listZenModels, isZenModel, ZEN_MODELS_URL, ZEN_CHAT_URL, ZEN_API_BASE, assertZenUrl } from './zen.js';
+import {
+  listOpenRouterModels,
+  openRouterCatalogError,
+  openrouterApiKey,
+  isOpenRouterModel,
+  defaultOpenRouterModel,
+  OPENROUTER_MODELS_URL,
+  OPENROUTER_CHAT_URL,
+  OPENROUTER_API_BASE,
+  OPENROUTER_CATALOG_NAME
+} from './openrouter.js';
 
 const cfg = loadConfig();
 const bridge = new Bridge({ maxLogLines: cfg.observer.maxLogLines });
@@ -22,6 +33,10 @@ const internalLogger = message => bridge.debug('internal', message);
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 let lastStateLog = '';
 let latestPlanId = null;
+
+function activeProvider() {
+  return cfg.model.provider === 'openrouter' || isOpenRouterModel(cfg.model.model) ? 'openrouter' : 'zen';
+}
 const APPROVAL_WORDS = new Set([
   'yes', 'ok', 'okay', 'approve', 'approved', 'go ahead', 'do it', 'execute', 'confirm'
 ]);
@@ -141,6 +156,22 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'GET' && url.pathname === '/api/models') {
+    if (activeProvider() === 'openrouter') {
+      const models = await listOpenRouterModels(cfg);
+      return json(res, 200, {
+        catalog: OPENROUTER_CATALOG_NAME,
+        catalogUrl: OPENROUTER_MODELS_URL,
+        inferenceUrl: OPENROUTER_CHAT_URL,
+        provider: 'openrouter',
+        gateway: 'openrouter',
+        keyConfigured: Boolean(openrouterApiKey(cfg)),
+        configured: isModelConfigured(cfg),
+        selected: cfg.model.model,
+        catalogError: openRouterCatalogError(),
+        models
+      });
+    }
+
     const models = await listZenModels(cfg);
     const key = await resolveZenApiKey(cfg);
     if (!isModelConfigured(cfg)) await ensureOpencodeService({ logger: internalLogger });
@@ -148,6 +179,7 @@ const server = http.createServer(async (req, res) => {
       catalog: 'OpenCode Zen',
       catalogUrl: ZEN_MODELS_URL,
       inferenceUrl: assertZenUrl(ZEN_CHAT_URL),
+      provider: 'opencode-zen',
       gateway: await modelGatewayAsync(cfg),
       keyConfigured: Boolean(key),
       configured: isModelConfigured(cfg),
@@ -156,11 +188,103 @@ const server = http.createServer(async (req, res) => {
     });
   }
 
+  if (req.method === 'POST' && url.pathname === '/api/model/config') {
+    let body;
+    try { body = await readBody(req); } catch { return json(res, 400, { error: 'Invalid JSON body' }); }
+    const requested = String(body?.provider || cfg.model.provider || '').trim();
+    if (!['opencode-zen', 'zen', 'opencode', 'openrouter'].includes(requested)) {
+      return json(res, 400, { error: 'Unsupported provider' });
+    }
+    const provider = requested === 'openrouter' ? 'openrouter' : 'opencode-zen';
+    const patch = { model: { provider } };
+
+    if (provider === 'openrouter') {
+      if (typeof body?.apiKey === 'string') {
+        cfg.model.openrouterApiKey = body.apiKey.trim();
+        patch.model.openrouterApiKey = cfg.model.openrouterApiKey;
+      }
+      const catalog = await listOpenRouterModels(cfg);
+      let selected = String(body?.model || '').trim();
+      if (selected && !isOpenRouterModel(selected)) selected = `openrouter/${selected}`;
+
+      if (selected) {
+        if (!catalog.some(model => model.id === selected)) {
+          return json(res, openRouterCatalogError() ? 503 : 400, {
+            error: openRouterCatalogError()
+              ? `OpenRouter catalog unavailable: ${openRouterCatalogError()}`
+              : 'Model is not in the OpenRouter catalog fetched from the API'
+          });
+        }
+      } else if (!isOpenRouterModel(cfg.model.model) || !catalog.some(model => model.id === cfg.model.model)) {
+        selected = await defaultOpenRouterModel(cfg);
+        if (!selected) {
+          return json(res, 503, {
+            error: `OpenRouter catalog unavailable: ${openRouterCatalogError() || 'no models returned'}`
+          });
+        }
+      } else {
+        selected = cfg.model.model;
+      }
+
+      cfg.model.model = selected;
+      cfg.model.baseUrl = OPENROUTER_API_BASE;
+      cfg.model.apiKeyEnv = 'OPENROUTER_API_KEY';
+      Object.assign(patch.model, {
+        model: selected,
+        baseUrl: OPENROUTER_API_BASE,
+        apiKeyEnv: 'OPENROUTER_API_KEY'
+      });
+    } else {
+      const catalog = await listZenModels(cfg);
+      if (!isZenModel(cfg.model.model)) {
+        const selected = catalog.find(model => model.free && model.tools)?.id;
+        if (selected) {
+          cfg.model.model = selected;
+          patch.model.model = selected;
+        }
+      }
+      cfg.model.baseUrl = ZEN_API_BASE;
+      cfg.model.apiKeyEnv = 'OPENCODE_API_KEY';
+      Object.assign(patch.model, { baseUrl: ZEN_API_BASE, apiKeyEnv: 'OPENCODE_API_KEY' });
+    }
+
+    saveLocalConfig(patch);
+    return json(res, 200, {
+      ok: true,
+      provider,
+      catalog: provider === 'openrouter' ? 'openrouter' : 'zen',
+      selected: cfg.model.model,
+      gateway: await modelGatewayAsync(cfg),
+      keyConfigured: Boolean(provider === 'openrouter' ? openrouterApiKey(cfg) : await resolveZenApiKey(cfg))
+    });
+  }
+
   if (req.method === 'POST' && url.pathname === '/api/model/select') {
     let body;
     try { body = await readBody(req); } catch { return json(res, 400, { error: 'Invalid JSON body' }); }
     const selected = String(body?.model || '').trim();
     if (!selected) return json(res, 400, { error: 'model is required' });
+
+    if (activeProvider() === 'openrouter' || body?.provider === 'openrouter' || isOpenRouterModel(selected)) {
+      const models = await listOpenRouterModels(cfg);
+      if (!models.some(model => model.id === selected)) {
+        return json(res, openRouterCatalogError() ? 503 : 400, {
+          error: openRouterCatalogError()
+            ? `OpenRouter catalog unavailable: ${openRouterCatalogError()}`
+            : 'Model is not in the OpenRouter catalog fetched from the API'
+        });
+      }
+      cfg.model.model = selected;
+      cfg.model.provider = 'openrouter';
+      cfg.model.baseUrl = OPENROUTER_API_BASE;
+      cfg.model.apiKeyEnv = 'OPENROUTER_API_KEY';
+      saveLocalConfig({
+        model: { provider: 'openrouter', model: selected, baseUrl: OPENROUTER_API_BASE, apiKeyEnv: 'OPENROUTER_API_KEY' }
+      });
+      return json(res, 200, {
+        ok: true, selected, catalog: 'openrouter', provider: 'openrouter', gateway: await modelGatewayAsync(cfg)
+      });
+    }
 
     const models = await listZenModels(cfg);
     if (!models.some(m => m.id === selected) && !isZenModel(selected)) {
@@ -174,23 +298,25 @@ const server = http.createServer(async (req, res) => {
     saveLocalConfig({
       model: { provider: 'opencode-zen', model: selected, baseUrl: ZEN_API_BASE, apiKeyEnv: 'OPENCODE_API_KEY' }
     });
-    return json(res, 200, { ok: true, selected, catalog: 'zen', gateway: await modelGatewayAsync(cfg) });
+    return json(res, 200, { ok: true, selected, catalog: 'zen', provider: 'opencode-zen', gateway: await modelGatewayAsync(cfg) });
   }
 
   if (req.method === 'GET' && url.pathname === '/api/model/status') {
-    if (!isModelConfigured(cfg)) await ensureOpencodeService({ logger: internalLogger });
+    const openrouter = activeProvider() === 'openrouter';
+    if (!openrouter && !isModelConfigured(cfg)) await ensureOpencodeService({ logger: internalLogger });
     const gateway = await modelGatewayAsync(cfg);
-    const key = await resolveZenApiKey(cfg);
+    const key = openrouter ? openrouterApiKey(cfg) : await resolveZenApiKey(cfg);
     return json(res, 200, {
       configured: isModelConfigured(cfg),
       planningEnabled: cfg.model.planningEnabled,
-      provider: cfg.model.provider,
-      catalog: 'zen',
+      provider: openrouter ? 'openrouter' : 'opencode-zen',
+      catalog: openrouter ? 'openrouter' : 'zen',
       gateway,
       keyConfigured: Boolean(key),
-      inferenceUrl: assertZenUrl(ZEN_CHAT_URL),
+      inferenceUrl: openrouter ? OPENROUTER_CHAT_URL : assertZenUrl(ZEN_CHAT_URL),
       model: cfg.model.model,
       serviceUrl: gateway === 'opencode-client' ? opencodeServiceUrl() : null,
+      catalogError: openrouter ? openRouterCatalogError() : null,
       opencode: opencodeDiagnostics(),
       active: isModelConfigured(cfg) && cfg.model.planningEnabled
     });
@@ -294,7 +420,7 @@ server.listen(cfg.port, cfg.host, () => {
   ensureDocsFresh(cfg, { logger: internalLogger }).catch(err => {
     internalLogger(`docs index not ready: ${err.message}`);
   });
-  if (!isModelConfigured(cfg)) {
+  if (activeProvider() !== 'openrouter' && !isModelConfigured(cfg)) {
     ensureOpencodeService({ logger: internalLogger }).catch(err => {
       internalLogger(`OpenCode service not available: ${err.message}`);
     });

@@ -17,6 +17,15 @@ import {
   assertZenUrl,
   isZenModel
 } from './zen.js';
+import {
+  listOpenRouterModels,
+  openrouterApiKey,
+  openRouterModelId,
+  openRouterHeaders,
+  isOpenRouterModel,
+  defaultOpenRouterModel,
+  OPENROUTER_CHAT_URL
+} from './openrouter.js';
 
 const OPENCODE_USER = 'opencode';
 // OpenCode's built-in `plan` agent is read-only (except its own plan files).
@@ -221,7 +230,17 @@ export async function resolveZenApiKey(cfg) {
   return zenApiKey(cfg) || await discoverZenApiKeyFromService(cfg);
 }
 
+export function isOpenRouterProvider(cfg) {
+  return cfg?.model?.provider === 'openrouter' || isOpenRouterModel(cfg?.model?.model);
+}
+
+export async function listModelsForProvider(cfg) {
+  if (isOpenRouterProvider(cfg)) return listOpenRouterModels(cfg);
+  return null;
+}
+
 export async function modelGatewayAsync(cfg) {
+  if (isOpenRouterProvider(cfg)) return 'openrouter';
   if (isZenProvider(cfg)) return await resolveZenApiKey(cfg) ? 'zen-direct' : 'opencode-client';
   if (cfg.model.provider === 'opencode') return 'opencode-client';
   return 'openai-compatible';
@@ -233,6 +252,7 @@ function isZenProvider(cfg) {
 }
 
 export function isModelConfigured(cfg) {
+  if (isOpenRouterProvider(cfg)) return Boolean(openrouterApiKey(cfg));
   if (isZenProvider(cfg) || cfg.model.provider === 'opencode') {
     return Boolean(zenApiKey(cfg) || discoverOpencodeService());
   }
@@ -240,6 +260,7 @@ export function isModelConfigured(cfg) {
 }
 
 export function modelGateway(cfg) {
+  if (isOpenRouterProvider(cfg)) return 'openrouter';
   if (isZenProvider(cfg)) return zenApiKey(cfg) ? 'zen-direct' : 'opencode-client';
   if (cfg.model.provider === 'opencode') return 'opencode-client';
   return 'openai-compatible';
@@ -475,12 +496,22 @@ function parseSse(buffer) {
 
 async function streamCompletion(cfg, { messages, tools, onDelta, signal, model } = {}) {
   const selected = model || cfg.model.model;
-  const zen = isZenProvider(cfg) || isZenModel(selected);
+  const openrouter = isOpenRouterProvider(cfg) || isOpenRouterModel(selected);
+  const zen = !openrouter && (isZenProvider(cfg) || isZenModel(selected));
   let url;
   let apiKey;
   let requestModel;
+  let headers;
 
-  if (zen) {
+  if (openrouter) {
+    apiKey = openrouterApiKey(cfg);
+    if (!apiKey) {
+      throw new Error('OpenRouter API key is missing. Paste it in the terminal model menu with Provider set to OpenRouter.');
+    }
+    url = OPENROUTER_CHAT_URL;
+    requestModel = openRouterModelId(selected);
+    headers = openRouterHeaders(apiKey);
+  } else if (zen) {
     apiKey = await resolveZenApiKey(cfg);
     if (!apiKey) throw new Error('No Zen key found. Connect OpenCode Zen or set OPENCODE_API_KEY.');
     url = await zenChatUrlFor(cfg, selected);
@@ -492,16 +523,18 @@ async function streamCompletion(cfg, { messages, tools, onDelta, signal, model }
     requestModel = selected;
   }
   assertZenUrl(url);
+  if (!headers) {
+    headers = {
+      'content-type': 'application/json',
+      authorization: `Bearer ${apiKey}`
+    };
+  }
 
   const timed = withTimeout(signal, cfg.model.timeoutMs || 60000);
   try {
     const res = await fetch(url, {
       method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        authorization: `Bearer ${apiKey}`,
-        ...(cfg.model.provider === 'openrouter' ? { 'HTTP-Referer': 'http://127.0.0.1', 'X-Title': 'AWS Cloud Engineer Agent' } : {})
-      },
+      headers,
       body: JSON.stringify({
         model: requestModel,
         messages,
@@ -610,6 +643,19 @@ export async function chatWithTools(cfg, {
   signal,
   logger
 } = {}) {
+  if (isOpenRouterProvider(cfg)) {
+    let selected = cfg.model.model;
+    if (!isOpenRouterModel(selected)) {
+      selected = await defaultOpenRouterModel(cfg);
+      if (!selected) throw new Error('OpenRouter catalog unavailable. Check network access and try again.');
+      cfg.model.model = selected;
+    }
+    if (!openrouterApiKey(cfg)) {
+      throw new Error('OpenRouter API key is missing. Paste it in the terminal model menu with Provider set to OpenRouter.');
+    }
+    return runToolLoop(cfg, { messages, tools, onDelta, toolHandler, maxTurns, signal, model: selected });
+  }
+
   const zenProvider = isZenProvider(cfg);
 
   if (zenProvider || cfg.model.provider === 'opencode') {

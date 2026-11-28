@@ -35,6 +35,13 @@
   .menu { position:absolute; top:48px; right:14px; width:380px; max-height:70vh; overflow:auto; background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px; z-index:10; box-shadow:0 12px 30px #0008; }
   .menu.hidden { display:none; }
   .menu input { width:100%; background:#0d141b; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:7px 10px; font:inherit; margin-bottom:8px; }
+  .menu select { width:100%; background:#0d141b; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:6px 10px; font:inherit; margin-bottom:8px; }
+  .menu label { display:block; color:var(--dim); font-size:11px; margin-bottom:4px; }
+  .provider-row, .key-row { margin-bottom:8px; padding-bottom:8px; border-bottom:1px solid var(--line); }
+  .key-row.hidden { display:none; }
+  .key-actions { display:flex; gap:8px; align-items:center; }
+  .key-status { color:var(--dim); font-size:11px; }
+  .key-status.on { color:var(--ok); }
   .menu-title { color:var(--dim); font-size:11px; margin-bottom:8px; }
   .model-section { color:var(--dim); font-size:10px; text-transform:uppercase; letter-spacing:.08em; margin:8px 4px 4px; padding-top:6px; border-top:1px solid var(--line); }
   .model-section:first-child { margin-top:0; padding-top:0; border-top:0; }
@@ -55,11 +62,26 @@
   <h1>AWS Agent</h1>
   <span id="region" class="region" title="Pinned from the active AWS console tab">Region: reading…</span>
   <span class="spacer"></span>
-  <button id="model-btn" class="model-btn" title="Change model — OpenCode Zen">Models…</button>
+  <button id="model-btn" class="model-btn" title="Change model or provider">Models…</button>
   <button id="refresh">Refresh state</button>
 </header>
 <div id="model-menu" class="menu hidden">
-  <div class="menu-title" id="model-status">OpenCode Zen · loading catalog…</div>
+  <div class="menu-title" id="model-status">Loading model catalog…</div>
+  <div class="provider-row">
+    <label for="provider-select">Provider</label>
+    <select id="provider-select">
+      <option value="opencode-zen">OpenCode Zen (free local client)</option>
+      <option value="openrouter">OpenRouter (API key)</option>
+    </select>
+  </div>
+  <div id="key-row" class="key-row hidden">
+    <label for="api-key">OpenRouter API key</label>
+    <input id="api-key" type="password" placeholder="sk-or-..." autocomplete="off" spellcheck="false">
+    <div class="key-actions">
+      <button id="save-key">Save key</button>
+      <span id="key-status" class="key-status"></span>
+    </div>
+  </div>
   <input id="model-search" type="text" placeholder="Search models… ↑↓ Enter Esc">
   <div id="model-list"></div>
 </div>

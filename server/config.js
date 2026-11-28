@@ -19,6 +19,7 @@ const defaults = {
     provider: 'opencode-zen',
     baseUrl: 'https://opencode.ai/inference/openai/v1',
     apiKeyEnv: 'OPENCODE_API_KEY',
+    openrouterApiKey: '',
     model: 'opencode/big-pickle',
     fallbackModels: [],
     catalogTtlMs: 3600000,

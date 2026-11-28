@@ -13,6 +13,16 @@ if (!/regionEl\.textContent\s*=/.test(js)) throw new Error('Terminal does not up
 if (/AWS page:|resource\(s\) visible/.test(js)) throw new Error('Terminal still logs repeated AWS state lines');
 if (/for \(const r of resources/.test(js)) throw new Error('Terminal still logs every visible resource');
 
+// Provider switching and the OpenRouter key field must be visible in the UI.
+if (!html.includes('id="provider-select"')) throw new Error('Terminal has no provider selector');
+if (!html.includes('value="openrouter"')) throw new Error('Provider selector has no OpenRouter option');
+if (!html.includes('id="api-key"')) throw new Error('Terminal has no OpenRouter API key field');
+if (!js.includes("'/api/model/config'")) throw new Error('Terminal cannot save provider/key configuration');
+if (/apiKey\s*=/.test(js) && /appendLog\([^)]*apiKey/.test(js)) {
+  throw new Error('Terminal could echo the API key into the log');
+}
+
 console.log('[terminal] pinned region element PASS');
 console.log('[terminal] state refresh does not append AWS page/resource logs PASS');
+console.log('[terminal] provider selector + OpenRouter key field PASS');
 console.log('[terminal] ALL PASS');

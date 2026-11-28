@@ -9,10 +9,16 @@ const modelMenu = document.getElementById('model-menu');
 const modelSearch = document.getElementById('model-search');
 const modelList = document.getElementById('model-list');
 const modelStatus = document.getElementById('model-status');
+const providerSelect = document.getElementById('provider-select');
+const keyRow = document.getElementById('key-row');
+const apiKeyInput = document.getElementById('api-key');
+const saveKeyBtn = document.getElementById('save-key');
+const keyStatus = document.getElementById('key-status');
 const regionEl = document.getElementById('region');
 let modelCatalog = [];
 let visibleModels = [];
 let highlightIndex = 0;
+let modelProvider = 'opencode-zen';
 
 let ws;
 let activePlan = null;
@@ -169,11 +175,19 @@ async function loadModels() {
     const res = await fetch('/api/models');
     const data = await res.json();
     modelCatalog = data.models || [];
+    modelProvider = data.provider || (String(data.selected || '').startsWith('openrouter/') ? 'openrouter' : 'opencode-zen');
+    providerSelect.value = modelProvider;
+    keyRow.classList.toggle('hidden', modelProvider !== 'openrouter');
+    apiKeyInput.value = '';
+    keyStatus.textContent = data.keyConfigured ? 'Key saved (hidden)' : 'No key saved';
+    keyStatus.classList.toggle('on', Boolean(data.keyConfigured));
     modelBtn.dataset.selected = data.selected;
     modelBtn.dataset.gateway = data.gateway || '';
+    modelBtn.dataset.provider = modelProvider;
     modelBtn.textContent = `Model: ${shortModel(data.selected)}`;
-    modelBtn.title = 'Change model — OpenCode Zen';
-    modelStatus.textContent = `opencode · ${data.catalog} · ${modelCatalog.length} models`;
+    modelBtn.title = `Change model — ${data.catalog}`;
+    modelStatus.textContent = `${providerLabel(modelProvider)} · ${data.catalog} · ${modelCatalog.length} models`
+      + (data.catalogError ? ` · catalog error: ${data.catalogError}` : '');
     highlightIndex = 0;
     renderModelList();
   } catch (err) {
@@ -181,7 +195,12 @@ async function loadModels() {
   }
 }
 
+function providerLabel(provider) {
+  return provider === 'openrouter' ? 'openrouter' : 'opencode';
+}
+
 function gatewayLabel(gateway) {
+  if (gateway === 'openrouter') return 'OpenRouter API';
   if (gateway === 'zen-direct') return 'Zen direct API';
   if (gateway === 'opencode-client') return 'official OpenCode client (no Go)';
   if (gateway === 'openai-compatible') return 'OpenAI-compatible';
@@ -189,7 +208,7 @@ function gatewayLabel(gateway) {
 }
 
 function shortModel(id) {
-  return String(id || '').replace(/^(opencode|zen)\//, '');
+  return String(id || '').replace(/^(opencode|zen|openrouter)\//, '');
 }
 
 function renderModelList() {
@@ -269,19 +288,53 @@ async function selectModel(model) {
     const res = await fetch('/api/model/select', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ model: model.id })
+      body: JSON.stringify({ model: model.id, provider: model.provider || modelProvider })
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Selection failed');
     modelBtn.dataset.selected = data.selected;
     modelBtn.dataset.gateway = data.gateway || '';
+    modelBtn.dataset.provider = data.provider || modelProvider;
     modelBtn.textContent = `Model: ${shortModel(data.selected)}`;
-    modelBtn.title = `Change model — OpenCode Zen`;
+    modelBtn.title = `Change model — ${data.catalog === 'openrouter' ? 'OpenRouter' : 'OpenCode Zen'}`;
   } catch (err) {
     appendLog('error', `Could not select model: ${err.message}`);
     loadModels();
   }
 }
+
+async function saveProviderConfig({ apiKey } = {}) {
+  const provider = providerSelect.value;
+  saveKeyBtn.disabled = true;
+  try {
+    const body = { provider };
+    if (apiKey !== undefined) body.apiKey = apiKey;
+    const res = await fetch('/api/model/config', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Provider configuration failed');
+    modelProvider = data.provider;
+    apiKeyInput.value = '';
+    keyStatus.textContent = data.keyConfigured ? 'Key saved (hidden)' : 'No key saved';
+    keyStatus.classList.toggle('on', Boolean(data.keyConfigured));
+    appendLog('ok', `AWS agent: provider is ${data.provider === 'openrouter' ? 'OpenRouter' : 'OpenCode Zen'}.`);
+    await loadModels();
+  } catch (err) {
+    appendLog('error', `Could not configure provider: ${err.message}`);
+  } finally {
+    saveKeyBtn.disabled = false;
+  }
+}
+
+providerSelect.onchange = () => {
+  keyRow.classList.toggle('hidden', providerSelect.value !== 'openrouter');
+  saveProviderConfig();
+};
+saveKeyBtn.onclick = () => saveProviderConfig({ apiKey: apiKeyInput.value.trim() });
+apiKeyInput.onkeydown = ev => { if (ev.key === 'Enter') { ev.preventDefault(); saveKeyBtn.click(); } };
 
 function submitTask() {
   const prompt = taskEl.value.trim();
