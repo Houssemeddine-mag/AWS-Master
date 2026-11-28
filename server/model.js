@@ -70,6 +70,12 @@ function cleanCliOutput(text) {
     .slice(0, 400);
 }
 
+function looksLikeLegacyOpencodeHelp(output) {
+  return /Commands:/i.test(output)
+    && /(opencode tui|opencode run|opencode completion)/i.test(output)
+    && !/\bservice\b/i.test(output);
+}
+
 async function serviceResponds(service) {
   if (!service?.url || !service?.password) return false;
   try {
@@ -116,6 +122,7 @@ export function opencodeDiagnostics() {
     autoStartError: autoStartAttempt.error,
     autoStartOutput: autoStartAttempt.output,
     autoStartStatus: autoStartAttempt.status,
+    needsV2Upgrade: looksLikeLegacyOpencodeHelp(autoStartAttempt.output),
     cli: opencodeCliDiagnostic()
   };
 }
@@ -170,11 +177,17 @@ export async function ensureOpencodeService({ logger } = {}) {
     await new Promise(resolve => setTimeout(resolve, 200));
   }
 
-  const reasons = [];
-  if (startStatus !== 0 && startStatus !== null) reasons.push(`exit ${startStatus}`);
-  if (startOutput) reasons.push(startOutput);
-  if (!reasons.length) reasons.push('service did not become ready');
-  autoStartAttempt.error = reasons.join(' — ');
+  if (looksLikeLegacyOpencodeHelp(startOutput)) {
+    autoStartAttempt.error =
+      'Installed OpenCode is V1/legacy and has no `service start` command. Upgrade to V2: '
+      + 'npm uninstall -g opencode @opencode/cli && npm install -g @opencode/cli';
+  } else {
+    const reasons = [];
+    if (startStatus !== 0 && startStatus !== null) reasons.push(`exit ${startStatus}`);
+    if (startOutput) reasons.push(startOutput);
+    if (!reasons.length) reasons.push('service did not become ready');
+    autoStartAttempt.error = reasons.join(' — ');
+  }
   logger?.(`model: OpenCode service unavailable (${autoStartAttempt.error})`);
   return null;
 }
@@ -642,8 +655,12 @@ export async function chatWithTools(cfg, {
 
     const diag = opencodeDiagnostics();
     const reasons = [];
+    if (diag.cli.installed) reasons.push(`OpenCode CLI ${diag.cli.version}`);
     if (!diag.cli.installed) reasons.push(`OpenCode CLI not found (${diag.cli.error})`);
-    else if (diag.autoStartError) reasons.push(`OpenCode auto-start failed (${diag.autoStartError})`);
+    if (diag.needsV2Upgrade && !/Upgrade to V2/i.test(diag.autoStartError || '')) {
+      reasons.push('installed OpenCode is V1/legacy; upgrade to V2');
+    }
+    if (diag.autoStartError) reasons.push(`OpenCode auto-start failed (${diag.autoStartError})`);
     else if (!diag.serviceUrl) reasons.push('OpenCode service was not found');
     if (lastError) reasons.push(`model error: ${lastError.message}`);
     const detail = reasons.length ? ` ${reasons.join('; ')}.` : '';

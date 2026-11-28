@@ -57,7 +57,13 @@ npm install
 npm start
 ```
 
-Free-tier planning needs OpenCode installed and logged in on the same machine. The agent auto-starts the local OpenCode service if it is not running. No Console API key is required for free models.
+Free-tier planning needs **OpenCode V2** installed and logged in on the same machine (`opencode --version` must print `2.x`). The agent auto-starts the V2 local service if it is not running. No Console API key is required for free models. V1/legacy CLI installs are not compatible because they have no `opencode service` commands. Upgrade with:
+
+```powershell
+npm uninstall -g opencode @opencode/cli
+npm install -g @opencode/cli
+opencode --version
+```
 
 Model-driven planning (OpenCode Zen):
 
