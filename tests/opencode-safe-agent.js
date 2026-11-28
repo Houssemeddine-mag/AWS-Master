@@ -24,6 +24,7 @@ globalThis.fetch = async (url, options = {}) => {
   const pathname = new URL(String(url)).pathname;
   const method = options.method || 'GET';
 
+  if (pathname === '/api/info') return json({ data: { version: 'test' } });
   if (pathname === '/api/provider') {
     return json({ data: [{ id: 'opencode', integrationID: 'opencode', settings: { apiKey: 'public' } }] });
   }

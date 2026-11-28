@@ -54,8 +54,35 @@ export function discoverOpencodeService() {
   return null;
 }
 
-let autoStartAttempt = { at: 0, started: false, error: null };
+let autoStartAttempt = { at: 0, started: false, error: null, output: '', status: null };
 let cliProbe = { at: 0, data: null };
+
+function cleanCliOutput(text) {
+  return String(text || '')
+    .replace(/\x1b\[[0-9;]*[A-Za-z]/g, ' ')
+    .replace(/[\u2800-\u28FF\u2580-\u259F]/g, ' ')
+    .replace(/\r/g, '\n')
+    .split('\n')
+    .map(line => line.trim())
+    .filter(line => /[A-Za-z0-9]/.test(line) && !/^https?:\/\//.test(line))
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .slice(0, 400);
+}
+
+async function serviceResponds(service) {
+  if (!service?.url || !service?.password) return false;
+  try {
+    const auth = Buffer.from(`${OPENCODE_USER}:${service.password}`).toString('base64');
+    const res = await fetch(`${service.url}/api/info`, {
+      headers: { authorization: `Basic ${auth}` },
+      signal: AbortSignal.timeout(2500)
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
 
 export function opencodeCliDiagnostic() {
   if (cliProbe.data && Date.now() - cliProbe.at < 60000) return cliProbe.data;
@@ -69,11 +96,12 @@ export function opencodeCliDiagnostic() {
       timeout: 10000
     });
     const output = `${result.stdout || ''}${result.stderr || ''}`.trim();
+    const useful = cleanCliOutput(output);
     if (result.error) throw result.error;
     if (result.status !== 0 && result.status !== null) {
-      throw new Error(output ? output.split('\n')[0].slice(0, 300) : `exit ${result.status}`);
+      throw new Error(useful || `exit ${result.status}`);
     }
-    data = { installed: true, version: output.split('\n')[0].slice(0, 100), error: null };
+    data = { installed: true, version: useful.split(' ').slice(0, 6).join(' ') || 'unknown', error: null };
   } catch (err) {
     data = { installed: false, version: null, error: err.message };
   }
@@ -86,6 +114,8 @@ export function opencodeDiagnostics() {
   return {
     serviceUrl: opencodeServiceUrl(),
     autoStartError: autoStartAttempt.error,
+    autoStartOutput: autoStartAttempt.output,
+    autoStartStatus: autoStartAttempt.status,
     cli: opencodeCliDiagnostic()
   };
 }
@@ -95,16 +125,20 @@ export function opencodeDiagnostics() {
 // it automatically instead of asking for a paid Console key.
 export async function ensureOpencodeService({ logger } = {}) {
   const existing = discoverOpencodeService();
-  if (existing) {
+  if (existing && await serviceResponds(existing)) {
     autoStartAttempt.error = null;
     return existing;
   }
 
   const now = Date.now();
   if (autoStartAttempt.started && now - autoStartAttempt.at < 30000) {
-    return discoverOpencodeService();
+    const cached = discoverOpencodeService();
+    return cached && await serviceResponds(cached) ? cached : null;
   }
-  autoStartAttempt = { at: now, started: true, error: null };
+
+  let startOutput = '';
+  let startStatus = null;
+  autoStartAttempt = { at: now, started: true, error: null, output: '', status: null };
 
   try {
     const result = spawnSync('opencode', ['service', 'start'], {
@@ -113,27 +147,35 @@ export async function ensureOpencodeService({ logger } = {}) {
       encoding: 'utf8',
       timeout: 15000
     });
-    const output = `${result.stdout || ''}${result.stderr || ''}`.trim();
+    startOutput = cleanCliOutput(`${result.stdout || ''}${result.stderr || ''}`);
+    startStatus = result.status;
+    autoStartAttempt.output = startOutput;
+    autoStartAttempt.status = startStatus;
     if (result.error) throw result.error;
-    if (result.status !== 0 && result.status !== null) {
-      throw new Error(output ? output.split('\n')[0].slice(0, 300) : `exit ${result.status}`);
-    }
   } catch (err) {
-    autoStartAttempt.error = err.message;
-    logger?.(`model: could not auto-start OpenCode service (${err.message})`);
+    autoStartAttempt.error = startOutput ? `${err.message}: ${startOutput}` : err.message;
+    logger?.(`model: could not auto-start OpenCode service (${autoStartAttempt.error})`);
     return null;
   }
 
-  const deadline = Date.now() + 5000;
+  const deadline = Date.now() + 8000;
   while (Date.now() < deadline) {
     const service = discoverOpencodeService();
-    if (service) {
+    if (service && await serviceResponds(service)) {
       autoStartAttempt.error = null;
+      autoStartAttempt.output = startOutput;
+      autoStartAttempt.status = startStatus;
       return service;
     }
-    await new Promise(resolve => setTimeout(resolve, 150));
+    await new Promise(resolve => setTimeout(resolve, 200));
   }
-  autoStartAttempt.error = 'OpenCode service did not become ready after `opencode service start`.';
+
+  const reasons = [];
+  if (startStatus !== 0 && startStatus !== null) reasons.push(`exit ${startStatus}`);
+  if (startOutput) reasons.push(startOutput);
+  if (!reasons.length) reasons.push('service did not become ready');
+  autoStartAttempt.error = reasons.join(' — ');
+  logger?.(`model: OpenCode service unavailable (${autoStartAttempt.error})`);
   return null;
 }
 
