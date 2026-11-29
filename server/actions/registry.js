@@ -44,14 +44,14 @@ const ec2Launch = action({
     { param: 'securityGroup', question: 'Which security group should I attach?', kind: 'select', options: ['Default security group', 'Create a web security group (SSH + HTTP)'], default: 'Default security group', required: false }
   ],
   commands: [
-    click('Launch instance', 'Launch Instances', 'New instance'),
+    click('Launch instance', 'Launch instances', 'Launch an EC2 instance', 'Launch an instance', 'Launch Instances', 'New instance'),
     waitFor('Name and tags', 15000),
     type('Name', '{{instanceName}}'),
     click('{{ami}}', 'Amazon Linux', 'Ubuntu', 'Debian', 'Quick start'),
     click('{{instanceType}}', 't3.micro', 'Instance type'),
     click('{{keyPair}}', 'Create a new key pair', 'Choose an existing key pair'),
     click('{{securityGroup}}', 'Default security group', 'Select a security group'),
-    click('Launch instance', 'Launch'),
+    click('Launch instance', 'Launch instances', 'Launch', 'Review and launch'),
     assertTexts('{{instanceName}}', 'Instances', 'i-')
   ]
 });

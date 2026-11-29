@@ -101,6 +101,9 @@ calls.length = 0;
 const allowedDestructive = await executePlan(awaitingConfirmation, bridge, {});
 if (!allowedDestructive.ok) throw new Error(`Explicitly approved destructive action failed: ${allowedDestructive.reason}`);
 if (!calls.some(call => call.action === 'click')) throw new Error(`Approved destructive action did not use browser commands: ${calls.map(c => c.action).join(', ')}`);
+if (!calls.some(call => call.action === 'click' && call.params?.strict === true)) {
+  throw new Error('Destructive clicks did not require unambiguous targets');
+}
 console.log('[executor] approved destructive action runs after exact confirmation PASS');
 
 const staleState = { ...fakeState, region: 'eu-west-1', url: 'https://eu-west-1.console.aws.amazon.com/ec2/home?region=eu-west-1#Instances:' };
@@ -163,4 +166,40 @@ if (!completed.ok || guidedPlan.status !== 'executed') throw new Error(`Guided p
 if (!calls.some(call => call.action === 'click') || !calls.some(call => call.action === 'type')) throw new Error('Resumed guided step did not use browser commands');
 if (questions.length !== 2) throw new Error(`Expected two decision questions, got ${questions.length}`);
 console.log('[executor] guided step pauses, asks, and resumes to completion PASS');
+
+const shellCalls = [];
+const shellBridge = {
+  state: fakeState,
+  log: () => {},
+  setState: state => { shellBridge.state = state; },
+  request: async (action, params) => {
+    shellCalls.push({ action, params });
+    if (action === 'click') throw new Error('No unambiguous visible element matching: Launch instance');
+    if (action === 'cloudshell') return { ok: true, output: 'i-0123456789abcdef0\n' };
+    if (action === 'getState') return fakeState;
+    return { ok: true };
+  }
+};
+const shellPlan = {
+  id: 'shell-plan',
+  region: 'us-east-1',
+  status: 'approved',
+  guided: false,
+  request: 'create a new ec2 instance named stream',
+  steps: [{
+    label: 'Launch EC2 instance',
+    actionId: 'ec2.instance.launch',
+    params: { instanceName: 'stream', instanceType: 't3.small' }
+  }]
+};
+const shellResult = await executePlan(shellPlan, shellBridge, { cloudShell: { enabled: true, timeoutMs: 1000 } });
+if (!shellResult.ok || shellPlan.status !== 'executed') throw new Error(`CloudShell fallback did not complete: ${shellResult.reason}`);
+if (!shellCalls.some(call => call.action === 'navigate' && String(call.params.url).includes('cloudshell'))) {
+  throw new Error('Fallback did not open CloudShell');
+}
+if (!shellCalls.some(call => call.action === 'cloudshell' && String(call.params.command).includes('aws ec2 run-instances'))) {
+  throw new Error('Fallback did not run the validated AWS CLI command');
+}
+if (shellResult.results[0].via !== 'cloudshell') throw new Error('Fallback result was not recorded');
+console.log('[executor] UI failure recovered through guarded CloudShell fallback PASS');
 console.log('[executor] ALL PASS');

@@ -15,6 +15,10 @@ const defaults = {
     spendCapUsdPerPlan: 5,
     requireApproval: true
   },
+  cloudShell: {
+    enabled: true,
+    timeoutMs: 90000
+  },
   model: {
     provider: 'opencode-zen',
     baseUrl: 'https://opencode.ai/inference/openai/v1',

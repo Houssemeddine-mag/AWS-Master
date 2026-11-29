@@ -1,6 +1,7 @@
 import { getAction, renderStepCommands } from './actions/registry.js';
 import { pendingChoices, mergedParams, questionPayload, safetyConfirmations } from './guidance.js';
 import { checkSpendCap } from './policy.js';
+import { cloudShellPlan, cloudShellUrl } from './cloudshell.js';
 
 async function ensureFreshState(plan, bridge) {
   const isConsole = state => /^https:\/\/(?:[^/]+\.)?console\.aws\.amazon\.com\//i.test(state?.url || '');
@@ -58,6 +59,41 @@ function blockResult(plan, bridge, index, results, reason) {
   if (plan.steps?.[index]) plan.steps[index].status = 'blocked';
   bridge.log('error', reason);
   return { ok: false, results, failedStep: index + 1, reason };
+}
+
+async function runCloudShellFallback(plan, action, params, bridge, cfg) {
+  if (cfg?.cloudShell?.enabled === false) return null;
+  const fallback = cloudShellPlan(action.id, params, plan.region);
+  if (!fallback) return null;
+
+  bridge.log('info', `UI step could not be completed; trying guarded CloudShell fallback: ${fallback.description}`);
+  const guard = await ensureFreshState(plan, bridge);
+  if (!guard.ok) throw new Error(guard.reason);
+
+  const url = cloudShellUrl(plan.region);
+  if (!url) throw new Error('CloudShell fallback requires the live console region');
+  await bridge.request('navigate', { url }, 15000);
+
+  const timeoutMs = Number(cfg?.cloudShell?.timeoutMs) || 90000;
+  let output = '';
+  for (const [index, command] of fallback.commands.entries()) {
+    if (plan.cancelled) return null;
+    // Build the marker from split pieces so the terminal echo of the typed
+    // command cannot satisfy the completion check before the command runs.
+    const token = `${Date.now()}${Math.random().toString(36).slice(2, 8)}${index}`;
+    const marker = `__AWS_AGENT_DONE_${token}`;
+    const echo = `echo "__AWS_AGENT_DONE_${token.slice(0, 6)}${token.slice(6)}"`;
+    const response = await bridge.request('cloudshell', {
+      command: `${command}; ${echo}`,
+      marker,
+      timeoutMs
+    }, timeoutMs + 15000);
+    output += `${String(response?.output || '')}\n`;
+  }
+  if (!fallback.expect.test(output)) {
+    throw new Error('CloudShell finished but the expected AWS result was not visible in the terminal output');
+  }
+  return fallback;
 }
 
 const describe = command => {
@@ -156,7 +192,10 @@ export async function executePlan(plan, bridge, cfg = {}) {
         if (plan.cancelled) return cancelResult(plan, bridge, index, results);
         const detail = describe(command);
         bridge.log('info', `  ${command.action}${detail ? ` — ${detail}` : ''}`);
-        const data = await bridge.request(command.action, command.params || {}, command.timeoutMs || 15000);
+        const commandParams = command.action === 'click' && action.risk === 'destructive'
+          ? { ...(command.params || {}), strict: true }
+          : (command.params || {});
+        const data = await bridge.request(command.action, commandParams, command.timeoutMs || 15000);
         if (plan.cancelled) return cancelResult(plan, bridge, index, results);
         if (command.action === 'getState' && data) bridge.setState(data);
       }
@@ -169,6 +208,25 @@ export async function executePlan(plan, bridge, cfg = {}) {
       execution.stepIndex = index + 1;
       bridge.log('ok', `Verified: ${action.label}`);
     } catch (err) {
+      if (plan.cancelled) return cancelResult(plan, bridge, index, results);
+
+      if (action.risk !== 'read' && cfg?.cloudShell?.enabled !== false) {
+        try {
+          const fallback = await runCloudShellFallback(plan, action, mergedParams(step, plan), bridge, cfg);
+          if (fallback) {
+            const state = await bridge.request('getState', {}, 10000);
+            if (state) bridge.setState(state);
+            step.status = 'done';
+            results.push({ step: index + 1, action: action.id, status: 'done', via: 'cloudshell' });
+            execution.stepIndex = index + 1;
+            bridge.log('ok', `Verified via CloudShell: ${action.label}`);
+            continue;
+          }
+        } catch (shellErr) {
+          err = new Error(`${err.message} CloudShell fallback also failed: ${shellErr.message}`);
+        }
+      }
+
       step.status = 'failed';
       results.push({ step: index + 1, action: action.id, status: 'failed', error: err.message });
       bridge.log('error', `Step ${index + 1} failed: ${err.message}`);

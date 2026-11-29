@@ -435,14 +435,17 @@ async function resolvePoint(params) {
     : [params.text || params.label || params.selector];
   if (!targets.length || !targets[0]) throw new Error('click needs text, label, selector, candidates, or x/y');
 
+  const strict = params.strict === true;
   let fallback = null;
   for (const target of targets) {
     const expr = `(${findTargetInPage.toString()})(${JSON.stringify(target)})`;
     const result = await send('Runtime.evaluate', { expression: expr, returnByValue: true });
     const point = result.result?.value;
     if (!point) continue;
-    // Prefer an exact, unambiguous element. Never guess between several
-    // similarly labelled buttons in a destructive or state-changing wizard.
+    // Parent containers often repeat a button's text and inflate "matches".
+    // One exact visible label is enough for create/config steps. Destructive
+    // steps still require a single total match so we never guess.
+    if (!strict && point.exactMatches === 1) return point;
     if (point.exactMatches === 1 && point.matches === 1) return point;
     if (point.matches === 1 && !fallback) fallback = point;
   }
@@ -519,6 +522,39 @@ function assertInPage(spec) {
   // Verification is only honest when every expected marker is present. A single
   // generic word like "Instances" must not be treated as proof of creation.
   return { ok: needles.length > 0 && missing.length === 0, found, missing, heading: document.querySelector('h1,h2,[role="heading"]')?.textContent?.trim() || '' };
+}
+
+function findCloudShellTarget() {
+  const selectors = [
+    '.xterm-helper-textarea',
+    '[aria-label*="terminal" i] textarea',
+    '.xterm textarea',
+    '.xterm',
+    '[role="textbox"]'
+  ];
+  for (const selector of selectors) {
+    for (const el of document.querySelectorAll(selector)) {
+      const rect = el.getBoundingClientRect();
+      const style = el.ownerDocument?.defaultView?.getComputedStyle?.(el);
+      if (rect.width < 4 || rect.height < 4 || style?.visibility === 'hidden' || style?.display === 'none') continue;
+      return { x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2), selector };
+    }
+  }
+  return null;
+}
+
+function waitForCloudShellMarker(marker, timeoutMs) {
+  return new Promise(resolve => {
+    const started = Date.now();
+    const limit = Number(timeoutMs) || 60000;
+    const check = () => {
+      const text = document.body ? document.body.innerText : '';
+      if (text.includes(marker)) return resolve({ ok: true, text: text.slice(-8000) });
+      if (Date.now() - started > limit) return resolve({ ok: false, text: text.slice(-8000) });
+      setTimeout(check, 300);
+    };
+    check();
+  });
 }
 
 /* ---------- Command dispatcher ---------- */
@@ -601,6 +637,27 @@ async function handleCommand(raw) {
         if (!isAwsUrl(msg.params?.url)) throw new Error('Navigation outside AWS domains blocked');
         data = await send('Page.navigate', { url: msg.params.url });
         break;
+      case 'cloudshell': {
+        const command = String(msg.params?.command || '');
+        const marker = String(msg.params?.marker || '');
+        if (!command) throw new Error('CloudShell command is required');
+        if (!/^__AWS_AGENT_DONE_[A-Za-z0-9_]+$/.test(marker)) throw new Error('Invalid CloudShell marker');
+        const targetExpr = `(${findCloudShellTarget.toString()})()`;
+        const targetResult = await send('Runtime.evaluate', { expression: targetExpr, returnByValue: true });
+        const target = targetResult.result?.value;
+        if (!target) throw new Error('CloudShell terminal is not visible');
+        await clickAt(target.x, target.y);
+        await send('Input.insertText', { text: command });
+        const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
+        await send('Input.dispatchKeyEvent', { type: 'keyDown', ...enter });
+        await send('Input.dispatchKeyEvent', { type: 'keyUp', ...enter });
+        const waitExpr = `(${waitForCloudShellMarker.toString()})(${JSON.stringify(marker)}, ${Number(msg.params?.timeoutMs) || 60000})`;
+        const waited = await send('Runtime.evaluate', { expression: waitExpr, returnByValue: true, awaitPromise: true });
+        const result = waited.result?.value || {};
+        if (!result.ok) throw new Error('CloudShell command did not finish in time');
+        data = { ok: true, output: String(result.text || '') };
+        break;
+      }
       default:
         throw new Error(`Unknown action: ${msg.action}`);
     }
