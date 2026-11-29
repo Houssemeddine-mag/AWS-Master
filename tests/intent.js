@@ -78,7 +78,7 @@ if (unsafeReadDecision instanceof Error) {
   throw new Error('Read-only decision kept a mutating action');
 }
 
-const missingParam = await interpretPrompt({
+const guidedPlan = await interpretPrompt({
   cfg,
   prompt: 'start that instance',
   state,
@@ -91,12 +91,62 @@ const missingParam = await interpretPrompt({
     }
   })
 });
-if (missingParam.mode !== 'clarify') throw new Error('Missing required parameter did not become a clarification');
-if (!missingParam.questions.some(q => /instance id/i.test(q))) throw new Error('Clarification did not ask for the instance ID');
-if (missingParam.questions.some(q => /region/i.test(q))) throw new Error('Clarification asked for the region');
-if (missingParam.plan) throw new Error('Clarification still carried an executable plan');
+if (guidedPlan.mode !== 'plan') throw new Error('Missing parameter blocked the guided plan before execution');
+if (guidedPlan.plan?.steps.length !== 1) throw new Error('Guided plan lost its step');
+if (guidedPlan.plan.guided !== true) throw new Error('Guided plan was not marked guided');
 
-console.log('[intent] missing required parameter becomes a clarification PASS');
+let sawHistory = false;
+await interpretPrompt({
+  cfg,
+  prompt: 'now stop it',
+  state,
+  history: [{ role: 'user', text: 'launch an instance named web' }],
+  outcome: 'Created instance i-0abc1234def56789',
+  chat: async ({ messages }) => {
+    const serialized = JSON.stringify(messages);
+    sawHistory = serialized.includes('launch an instance named web')
+      && serialized.includes('i-0abc1234def56789');
+    return JSON.stringify({ mode: 'answer', answer: 'Stopped i-0abc1234def56789 in eu-west-1.', readOnly: true });
+  }
+});
+if (!sawHistory) throw new Error('Conversation history and last outcome were not passed to the model');
+
+const resumed = await interpretPrompt({
+  cfg,
+  prompt: 't3.small',
+  state,
+  pendingQuestion: { param: 'instanceType', question: 'Which instance type?' },
+  chat: async () => JSON.stringify({
+    mode: 'resume',
+    answers: { instanceType: 't3.small' },
+    answer: 'Using t3.small.'
+  })
+});
+if (resumed.mode !== 'resume') throw new Error('Follow-up answer was not treated as a resume');
+if (resumed.answers.instanceType !== 't3.small') throw new Error('Resume answer was not normalized');
+
+const rejectedNavigate = await interpretPrompt({
+  cfg,
+  prompt: 'open the bucket list',
+  state,
+  chat: async () => JSON.stringify({
+    mode: 'plan',
+    readOnly: false,
+    plan: {
+      summary: 'Open buckets',
+      steps: [{
+        label: 'Navigate',
+        actionId: 'browser.sequence',
+        commands: [{ action: 'navigate', params: { url: 'https://ap-south-1.console.aws.amazon.com/s3/buckets?region=ap-south-1' } }]
+      }]
+    }
+  })
+}).catch(err => err);
+if (!(rejectedNavigate instanceof Error)) throw new Error('Model-invented region survived navigation validation');
+
+console.log('[intent] missing parameter stays guided for step-by-step questions PASS');
+console.log('[intent] conversation history + resume answer PASS');
+console.log('[intent] generic wizard navigation is pinned to the live region PASS');
 console.log('[intent] LLM answer decision PASS');
 console.log('[intent] action plan + console region PASS');
 console.log('[intent] read-only mutation blocked PASS');

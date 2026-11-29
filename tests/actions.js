@@ -57,6 +57,15 @@ if (listActions().length < 30) throw new Error('Expected an expanded action cata
 if (!getAction('ec2.instance.start') || !getAction('dynamodb.table.create') || !getAction('cloudwatch.alarm.create')) {
   throw new Error('Core new adapters are missing');
 }
+if (!listActions().every(meta => Array.isArray(meta.choices))) {
+  throw new Error('Every adapter must expose guided choice metadata');
+}
+if (!getAction('browser.sequence')?.dynamic) {
+  throw new Error('Generic guided console adapter is missing');
+}
+if (!getAction('ec2.instance.launch').choices.some(choice => choice.param === 'instanceType')) {
+  throw new Error('EC2 launch does not expose its wizard decisions');
+}
 
 console.log(`[actions] ${listActions().length} adapters validated PASS`);
 console.log('[actions] supported browser commands + template defaults PASS');

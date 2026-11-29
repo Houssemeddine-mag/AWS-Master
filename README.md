@@ -25,8 +25,12 @@ Deliberately excluded: AWS Cost Explorer API (AWS bills per request). The model 
 - External log terminal with 5-minute refresh, direct answers, and action execution
 - LLM prompt interpreter: the model decides answer vs action from your words, with no regex rules
 - Region comes only from the extension's live console read; never from the prompt or a default
-- 44 real UI action adapters across EC2, Lambda, S3, IAM, RDS, DynamoDB, CloudWatch, SQS, SNS, EventBridge, Secrets Manager, and billing budgets
-- Required parameters are validated before execution; destructive and side-effectful actions require explicit approval
+- 53 real UI action adapters across EC2, Lambda, S3, IAM, RDS, DynamoDB, CloudWatch, SQS, SNS, EventBridge, Secrets Manager, Route 53, ECS, and billing budgets
+- Every adapter has guided decision metadata: after approval the executor walks the console wizard step by step and asks you at the exact step that needs a human choice, then resumes and finishes the workflow
+- A generic `browser.sequence` adapter lets the model drive any AWS console wizard that has no dedicated adapter, using browser actions read from the live page; its navigation is pinned to the live region and it always requires approval
+- Conversation memory keeps recent turns and the last AWS-visible outcome, so follow-ups like "now stop it" or "do the same in S3" keep the earlier context without treating remembered region as a region source
+- Account overview component on the right of the logs shows masked account ID, live region, regions/services observed, current page, resource counts by type, and status summary; no AWS keys or billed API calls
+- Required parameters are asked during the guided step instead of blocking the workflow; destructive and side-effectful actions still require explicit approval
 - Guarded executor: logs every browser command, verifies after each action, stops on first failure
 - Candidate-based element targeting so AWS console wording changes do not hard-break the agent
 - Local AWS docs index with TF-IDF search, robots-respecting crawler, and nightly refresh
@@ -127,6 +131,7 @@ node server/index.js
 # In another shell:
 $env:AGENT_TEST_BASE = 'http://127.0.0.1:8788'
 node tests/smoke.js
+node tests/guided-smoke.js
 ```
 
 ```bash
@@ -137,6 +142,7 @@ node tests/actions.js
 node tests/conversation.js
 node tests/intent.js
 node tests/executor.js
+node tests/account.js
 node tests/probe-readstate.js
 node tests/opencode-safe-agent.js
 node tests/terminal.js
@@ -167,8 +173,10 @@ curl "http://127.0.0.1:8787/api/cost?id=PLAN_ID"
 
 ## API
 
-- `POST /api/task` — `{ "prompt": "..." }` → returns plan + cost estimate
+- `POST /api/task` — `{ "prompt": "..." }` → returns answer, plan, or a paused question
 - `POST /api/approve` — `{ "id": "...", "approved": true, "answers": "..." }`
+- `POST /api/answer` — `{ "planId": "...", "answers": { "instanceType": "t3.small" } }` → resumes a paused guided step
+- `GET /api/account/overview` — passive account facts from the logged-in console
 - `GET /api/models` — model catalog for the active provider (Zen or OpenRouter)
 - `POST /api/model/config` — `{ "provider": "openrouter", "apiKey": "sk-or-..." }`; never returns the key
 - `POST /api/model/select` — `{ "provider": "openrouter", "model": "<API model ID>" }`

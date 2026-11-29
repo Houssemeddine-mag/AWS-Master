@@ -36,6 +36,7 @@ export function createPlan(prompt, decision, state) {
       account: state.account ? `${state.account.slice(0, 4)}••••${state.account.slice(-4)}` : null
     } : null,
     status: 'ready',
+    guided: decision?.plan?.guided !== false,
     readOnly: Boolean(decision?.readOnly),
     mode: 'plan',
     intent: {
@@ -69,6 +70,7 @@ export function formatPlan(plan) {
   }
   lines.push('Steps:');
   for (const [i, step] of plan.steps.entries()) lines.push(`  ${i + 1}. ${step.label}${step.note ? ` — ${step.note}` : ''}`);
+  if (plan.guided) lines.push('I will walk these steps with you and ask when a wizard choice needs your decision.');
   if (plan.docs?.length) lines.push(`Docs: ${plan.docs.join(' | ')}`);
   if (plan.questions?.length) {
     lines.push('Need clarification:');

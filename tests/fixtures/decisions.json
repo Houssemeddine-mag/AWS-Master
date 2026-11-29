@@ -26,6 +26,7 @@
       "why": "You pay per request and per millisecond, not for idle server time.",
       "matchedRule": "small-api",
       "budgetUsd": 10,
+      "guided": false,
       "cost": { "min": 0, "max": 2, "unit": "USD/month at low traffic" },
       "steps": [
         { "label": "Check existing Lambda functions", "actionId": "state.inspect" },
@@ -46,6 +47,7 @@
       "summary": "Enable versioning on the existing bucket.",
       "why": "Versioning protects against accidental overwrites with no request charge for the setting itself.",
       "matchedRule": "custom",
+      "guided": false,
       "cost": { "min": 0, "max": 0, "unit": "USD/month" },
       "budgetUsd": 10,
       "steps": [
@@ -53,6 +55,28 @@
           "label": "Enable S3 bucket versioning",
           "actionId": "s3.bucket.versioning.enable",
           "params": { "bucketName": "demo-bucket" }
+        }
+      ]
+    }
+  },
+  "create a security group": {
+    "mode": "plan",
+    "readOnly": false,
+    "serviceFocus": "ec2",
+    "consoleTarget": null,
+    "questions": [],
+    "plan": {
+      "summary": "Create a security group in the live console.",
+      "why": "Least-privilege network control with no extra charge.",
+      "matchedRule": "custom",
+      "guided": true,
+      "budgetUsd": 10,
+      "cost": { "min": 0, "max": 0, "unit": "USD/month" },
+      "steps": [
+        {
+          "label": "Create security group",
+          "actionId": "ec2.securityGroup.create",
+          "params": {}
         }
       ]
     }

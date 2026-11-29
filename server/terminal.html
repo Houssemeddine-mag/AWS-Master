@@ -18,8 +18,17 @@
   button:hover { border-color:var(--accent); }
   button.primary { background:#1d4ed8; border-color:#1d4ed8; color:white; }
   button.danger { background:#7f1d1d; border-color:#7f1d1d; color:white; }
-  main { flex:1; overflow:auto; padding:12px 14px; }
+  main { flex:1; min-height:0; display:flex; gap:12px; padding:12px 14px; }
+  #logs-pane { flex:1; min-width:0; overflow:auto; }
   #logs { white-space:pre-wrap; word-break:break-word; }
+  #account-panel { width:300px; flex:0 0 300px; overflow:auto; background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px 12px; }
+  #account-panel h2 { font-size:12px; margin:0 0 8px; color:var(--accent); }
+  .account-section { margin:10px 0 0; padding-top:8px; border-top:1px solid var(--line); }
+  .account-section:first-of-type { border-top:0; padding-top:0; margin-top:0; }
+  .account-label { color:var(--dim); font-size:11px; text-transform:uppercase; letter-spacing:.06em; }
+  .account-value { color:var(--fg); font-size:12px; margin:2px 0 6px; word-break:break-word; white-space:pre-line; }
+  .account-chip { display:inline-block; color:var(--accent); border:1px solid var(--line); border-radius:10px; padding:1px 7px; margin:2px 3px 0 0; font-size:11px; }
+  .account-note { color:var(--dim); font-size:10px; margin-top:10px; }
   .line { padding:1px 0; }
   .time { color:var(--dim); margin-right:8px; }
   .info { color:var(--fg); } .ok { color:var(--ok); } .warn { color:var(--warn); } .error { color:var(--err); } .aws { color:var(--accent); }
@@ -63,6 +72,7 @@
   <span id="region" class="region" title="Pinned from the active AWS console tab">Region: reading…</span>
   <span class="spacer"></span>
   <button id="model-btn" class="model-btn" title="Change model or provider">Models…</button>
+  <button id="analyze-account" title="Re-read the logged-in console and refresh account information">Analyze account</button>
   <button id="refresh">Refresh state</button>
 </header>
 <div id="model-menu" class="menu hidden">
@@ -86,8 +96,14 @@
   <div id="model-list"></div>
 </div>
 <main>
-  <div id="cards"></div>
-  <div id="logs"></div>
+  <div id="logs-pane">
+    <div id="cards"></div>
+    <div id="logs"></div>
+  </div>
+  <aside id="account-panel" aria-label="AWS account overview">
+    <h2>AWS account overview</h2>
+    <div class="account-value">Reading the logged-in console…</div>
+  </aside>
 </main>
 <footer>
   <input id="task" type="text" placeholder="Ask about AWS or describe a change…">

@@ -7,6 +7,8 @@ import { Bridge } from './bridge.js';
 import { createPlan } from './planner.js';
 import { interpretPrompt } from './intent.js';
 import { executePlan } from './executor.js';
+import { recordAnswers } from './guidance.js';
+import { ConversationMemory } from './memory.js';
 import { listActions, getAction } from './actions/registry.js';
 import { ensureDocsFresh, enrichPlan, searchDocs, docsStats, recentUpdates } from './docs/index.js';
 import { verifyPlanCost } from './cost/verify.js';
@@ -29,6 +31,7 @@ import {
 const cfg = loadConfig();
 const bridge = new Bridge({ maxLogLines: cfg.observer.maxLogLines });
 const plans = new Map();
+const memory = new ConversationMemory();
 const silentLogger = () => {};
 const internalLogger = message => bridge.debug('internal', message);
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -74,6 +77,17 @@ const server = http.createServer(async (req, res) => {
     } catch (err) {
       return json(res, 503, { error: err.message });
     }
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/account/overview') {
+    return json(res, 200, bridge.accountOverview());
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/answer') {
+    let body;
+    try { body = await readBody(req); } catch { return json(res, 400, { error: 'Invalid JSON body' }); }
+    const outcome = await answerPlan(body || {});
+    return json(res, outcome.statusCode, outcome.data);
   }
 
   if (req.method === 'GET' && url.pathname === '/api/browser/status') {
@@ -385,9 +399,13 @@ server.on('upgrade', (req, socket, head) => {
 bridge.on('state', state => {
   const resources = state?.resources || [];
   const signature = `${state?.service || 'aws'}|${state?.region || '?'}|${resources.length}`;
-  if (signature === lastStateLog) return;
-  lastStateLog = signature;
-  bridge.log('aws', `AWS state: ${state?.service || 'aws'} · ${state?.region || 'region?'} · ${resources.length} active resource(s).`);
+  if (signature !== lastStateLog) {
+    lastStateLog = signature;
+    bridge.log('aws', `AWS state: ${state?.service || 'aws'} · ${state?.region || 'region?'} · ${resources.length} active resource(s).`);
+  }
+  // Account overview is a separate right-side component, not a log line.
+  // It is safe to refresh on every state read because it never writes to logs.
+  bridge.broadcastTerminal('accountOverview', bridge.accountOverview());
 });
 
 bridge.on('terminal-message', (ws, msg) => {
@@ -407,6 +425,12 @@ bridge.on('terminal-message', (ws, msg) => {
       break;
     case 'refreshState':
       refreshState();
+      break;
+    case 'answer':
+      answerPlan(msg.payload || {}).catch(err => bridge.log('error', err.message));
+      break;
+    case 'analyzeAccount':
+      refreshState().then(() => sendAccountOverview()).catch(() => sendAccountOverview());
       break;
     default:
       break;
@@ -473,9 +497,40 @@ async function navigateForDecision(decision) {
 }
 
 function sendAnswer(prompt, text) {
+  memory.agent(text);
   const answer = { id: `answer-${Date.now()}`, type: 'answer', prompt, text };
   bridge.broadcastTerminal('answer', answer);
   return answer;
+}
+
+function sendAccountOverview() {
+  bridge.broadcastTerminal('accountOverview', bridge.accountOverview());
+}
+
+async function runPlan(plan) {
+  const result = await executePlan(plan, bridge, cfg);
+  if (result.paused) {
+    memory.agent(`I need your decision: ${result.question.question}`);
+    return { statusCode: 200, data: { ok: true, paused: true, status: plan.status, question: result.question, result } };
+  }
+  const message = result.ok
+    ? `Done — ${result.results.length} action(s) completed.`
+    : `Stopped at step ${result.failedStep}: ${result.reason}`;
+  if (result.ok) memory.recordOutcome(`${plan.request}: ${result.results.length} action(s) completed.`);
+  if (result.ok && latestPlanId === plan.id) latestPlanId = null;
+  bridge.broadcastTerminal(result.ok ? 'done' : 'error', { message, result });
+  return { statusCode: result.ok ? 200 : 500, data: { ok: result.ok, status: plan.status, result, message } };
+}
+
+async function answerPlan(payload = {}) {
+  const id = payload.planId || latestPlanId;
+  const plan = plans.get(id);
+  if (!plan) return { statusCode: 404, data: { error: 'Unknown plan' } };
+  if (plan.status !== 'waiting_for_user') {
+    return { statusCode: 409, data: { error: 'This plan is not waiting for a decision' } };
+  }
+  recordAnswers(plan, payload.answers || {});
+  return runPlan(plan);
 }
 
 function sendModelFailure(prompt, err) {
@@ -491,7 +546,8 @@ async function approvePlan(id, body = {}) {
   if (!plan) return { statusCode: 404, data: { error: 'Unknown plan' } };
 
   if (body.answers) {
-    plan.answers = body.answers;
+    if (plan.status === 'waiting_for_user') return answerPlan({ planId: id, answers: body.answers });
+    plan.answers = { ...(plan.answers || {}), ...body.answers };
     plan.questions = [];
     plan.status = 'ready';
     bridge.broadcastTerminal('plan', plan);
@@ -516,32 +572,49 @@ async function approvePlan(id, body = {}) {
   plan.status = 'approved';
   // Destructive actions stay blocked until this explicit approval point.
   plan.allowDestructive = true;
+  plan.execution = { stepIndex: 0 };
   bridge.log('ok', 'Executing approved AWS changes.');
-  const result = await executePlan(plan, bridge, cfg);
-  const message = result.ok
-    ? `Done — ${result.results.length} action(s) completed.`
-    : `Stopped at step ${result.failedStep}: ${result.reason}`;
-  bridge.broadcastTerminal(result.ok ? 'done' : 'error', { message, result });
-  return { statusCode: result.ok ? 200 : 500, data: { ok: result.ok, status: plan.status, result } };
+  return runPlan(plan);
 }
 
 async function handlePrompt(prompt) {
+  memory.user(prompt);
   const normalized = String(prompt || '').trim().toLowerCase();
   if (APPROVAL_WORDS.has(normalized)) {
-    if (!latestPlanId || !plans.has(latestPlanId)) {
+    const pending = plans.get(latestPlanId);
+    if (!pending) {
       return sendAnswer(prompt, 'There is no pending plan to approve. Tell me what you want to change in AWS first.');
     }
-    const approvedId = latestPlanId;
-    latestPlanId = null;
-    const outcome = await approvePlan(approvedId, { approved: true });
+    if (pending.status === 'waiting_for_user') {
+      const question = pending.pendingQuestion;
+      const value = question?.default || question?.options?.[0];
+      if (value) {
+        return (await answerPlan({ planId: pending.id, answers: { [question.param]: value } })).data;
+      }
+      return sendAnswer(prompt, `Please tell me the ${question?.param || 'missing detail'} so I can continue.`);
+    }
+    const outcome = await approvePlan(pending.id, { approved: true });
     return outcome.data;
   }
 
   if (bridge.extension) await refreshState();
 
+  const context = () => {
+    const paused = plans.get(latestPlanId);
+    return {
+      cfg,
+      prompt,
+      state: bridge.state,
+      logger: internalLogger,
+      history: memory.view(),
+      outcome: memory.outcome,
+      pendingQuestion: paused?.status === 'waiting_for_user' ? paused.pendingQuestion : null
+    };
+  };
+
   let decision;
   try {
-    decision = await interpretPrompt({ cfg, prompt, state: bridge.state, logger: internalLogger });
+    decision = await interpretPrompt(context());
   } catch (err) {
     return sendModelFailure(prompt, err);
   }
@@ -551,11 +624,21 @@ async function handlePrompt(prompt) {
     if (navigated) {
       const hint = decision.mode === 'plan' ? 'plan' : 'answer';
       try {
-        decision = await interpretPrompt({ cfg, prompt, state: bridge.state, logger: internalLogger, modeHint: hint });
+        decision = await interpretPrompt({ ...context(), modeHint: hint });
       } catch (err) {
         return sendModelFailure(prompt, err);
       }
     }
+  }
+
+  if (decision.mode === 'resume') {
+    const plan = plans.get(decision.planId || latestPlanId);
+    if (!plan || plan.status !== 'waiting_for_user') {
+      return sendAnswer(prompt, 'There is no paused AWS step to continue right now. Tell me what you would like to change.');
+    }
+    recordAnswers(plan, decision.answers);
+    if (decision.answer) memory.agent(decision.answer);
+    return (await runPlan(plan)).data;
   }
 
   if (decision.mode === 'answer' || decision.mode === 'clarify') {
@@ -570,6 +653,7 @@ async function handlePrompt(prompt) {
   const plan = await preparePlan(prompt, decision, bridge.state);
   plans.set(plan.id, plan);
   latestPlanId = plan.id;
+  memory.agent(`Plan ready: ${plan.summary}`);
 
   const cap = plan.budgetUsd || cfg.approval.spendCapUsdPerPlan;
   const needsApproval = plan.steps.some(step => {

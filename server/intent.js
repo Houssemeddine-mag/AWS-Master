@@ -7,7 +7,10 @@ import { listActions, getAction } from './actions/registry.js';
 import { searchDocs, recentUpdates } from './docs/index.js';
 import { maskAccount } from './conversation.js';
 
-const MODES = new Set(['answer', 'plan', 'clarify', 'navigate']);
+const MODES = new Set(['answer', 'plan', 'clarify', 'navigate', 'resume']);
+const BROWSER_COMMANDS = new Set([
+  'ping', 'scan', 'getState', 'click', 'type', 'scroll', 'screenshot', 'waitFor', 'assert', 'navigate'
+]);
 const TEST_DECISIONS = process.env.AGENT_TEST_DECISIONS
   ? JSON.parse(process.env.AGENT_TEST_DECISIONS)
   : {};
@@ -19,36 +22,54 @@ You will receive the live AWS console state read by a browser extension. It is t
 - region (copy state.region exactly, never invent one)
 - account, service, page, visible resources, and statuses
 
+You will also receive recent CONVERSATION HISTORY and the last AWS-visible outcome.
+Use them to resolve follow-ups: pronouns like "it", "that instance", "the bucket",
+"do the same for S3", and prompts that complete an earlier request. Never use a
+remembered region as a region source; region always comes from live state again.
+
 Hard rules:
 - Never ask the user for the region. Never use a remembered or example region.
 - If live state has no region, do not guess; set region to null.
 - Read-only / inspection / status / explanation / advice requests must use mode "answer" and must never produce mutating steps.
 - Explicit change requests (create, launch, stop, delete, configure, attach, etc.) use mode "plan".
-- Ask a clarifying question only when a non-region detail is genuinely missing and guessing would be unsafe.
+- If a PENDING QUESTION exists and the user's message answers it or continues that
+  workflow, use mode "resume" with an "answers" object mapping each param to the
+  user's value. If they start a different task, ignore the pending question.
+- A plan is guided by default. Fill in every parameter you already know from the
+  prompt, live state, history, or prior answers. Do NOT use mode "clarify" just
+  because a parameter is missing: keep the plan and let the guided executor ask
+  at the exact step that needs the decision. Use "clarify" only when the request
+  itself is ambiguous and several different resources could be meant.
 - For resource-specific actions, copy the exact resource ID or name from live state into params; never invent one.
-- Every requiredParams entry for a chosen action must be present and non-empty. If one is missing, return mode "clarify" with a question for it.
 - Actions marked approvalRequired or destructive are still valid plans; the host handles approval. Do not refuse them solely for being destructive.
+- When no dedicated action covers the requested AWS resource, use "browser.sequence".
+  Supply "commands" (an array of browser actions read from LIVE interactives) and
+  "choices" (human decision points). Only these browser actions are allowed:
+  ping, scan, getState, click, type, scroll, screenshot, waitFor, assert, navigate.
+  A navigate URL must not contain a region other than state.region.
 - Be an excellent AWS engineer: prefer least privilege, cheapest adequate design, and current AWS behaviour.
-- Do not invent resource IDs, statuses, spend, or account details. Use only the supplied live state and docs.
+- Do not invent resource IDs, statuses, spend, or account details. Use only the supplied live state, docs, and history.
 - If the current console page is the wrong page to answer, return mode "navigate" with consoleTarget.
 - After navigation the host will call you again with fresh state and a mode hint.
 
 Return exactly one JSON object with this shape:
 {
-  "mode": "answer|plan|clarify|navigate",
+  "mode": "answer|plan|clarify|navigate|resume",
   "answer": "conversational, truthful answer when mode is answer; include region from live state",
   "readOnly": true,
   "serviceFocus": "aws service slug or null",
   "consoleTarget": {"service":"ec2","view":"instances"} or null,
   "region": "copy state.region exactly or null",
   "questions": [],
+  "answers": {"instanceType":"t3.small"},
   "plan": {
     "summary": "one sentence",
     "why": "one sentence on cost/correctness",
     "matchedRule": "small-api|vm|static-site|database|iam|custom",
     "cost": {"min":0,"max":0,"unit":"USD/month"},
     "budgetUsd": 10,
-    "steps": [{"label":"...","actionId":"state.inspect","params":{},"note":""}]
+    "guided": true,
+    "steps": [{"label":"...","actionId":"state.inspect","params":{},"note":"","choices":[],"commands":[]}]
   }
 }
 For mode "plan", every step.actionId must come from the supplied allowed action IDs.`;
@@ -96,35 +117,75 @@ function extractJson(content) {
   return JSON.parse(text.slice(start, end + 1));
 }
 
-function normalizeSteps(value) {
+function normalizeChoices(value) {
   if (!Array.isArray(value)) return [];
   return value
-    .filter(step => step && getAction(step.actionId))
-    .map(step => ({
-      label: String(step.label || step.actionId),
-      actionId: step.actionId,
-      ...(step.params && typeof step.params === 'object' ? { params: step.params } : {}),
-      ...(step.note ? { note: String(step.note) } : {})
+    .filter(choice => choice && choice.param && choice.question)
+    .slice(0, 12)
+    .map(choice => ({
+      param: String(choice.param),
+      question: String(choice.question),
+      kind: String(choice.kind || 'text'),
+      ...(Array.isArray(choice.options) ? { options: choice.options.map(String).slice(0, 12) } : {}),
+      ...(choice.default !== undefined ? { default: String(choice.default) } : {}),
+      required: choice.required !== false
     }));
 }
 
-function missingRequiredParams(steps) {
-  const missing = [];
-  for (const step of steps) {
-    const action = getAction(step.actionId);
-    for (const param of action?.requiredParams || []) {
-      const value = step.params?.[param];
-      if (value === undefined || value === null || String(value).trim() === '') {
-        missing.push({ action, param });
+function normalizeCommands(value, state) {
+  if (!Array.isArray(value)) return [];
+  const region = state?.region || null;
+  return value
+    .filter(command => command && BROWSER_COMMANDS.has(command.action))
+    .slice(0, 40)
+    .map(command => {
+      const params = command.params && typeof command.params === 'object' && !Array.isArray(command.params)
+        ? command.params
+        : {};
+      if (command.action === 'navigate') {
+        const url = String(params.url || '');
+        const inRegion = url.match(/[?&]region=([a-z0-9-]+)/)?.[1]
+          || url.match(/https?:\/\/([a-z]{2}(?:-[a-z]+)+-\d+)\.console/)?.[1]
+          || null;
+        if (!/^https:\/\/[^\s]+\.amazonaws\.com\//i.test(url) || (inRegion && inRegion !== region)) return null;
       }
-    }
-  }
-  return missing;
+      return {
+        action: command.action,
+        params,
+        ...(command.timeoutMs ? { timeoutMs: Math.min(Number(command.timeoutMs) || 15000, 60000) } : {})
+      };
+    })
+    .filter(Boolean);
 }
 
-function paramQuestion({ action, param }) {
-  const pretty = param.replace(/([A-Z])/g, ' $1').toLowerCase();
-  return `I need the ${pretty} before I can ${action.label.toLowerCase()}.`;
+function normalizeSteps(value, state) {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter(step => step && getAction(step.actionId))
+    .map(step => {
+      const commands = normalizeCommands(step.commands, state);
+      // A generic wizard step without valid browser commands is not executable.
+      if (step.actionId === 'browser.sequence' && !commands.length) return null;
+      return {
+        label: String(step.label || step.actionId),
+        actionId: step.actionId,
+        ...(step.params && typeof step.params === 'object' ? { params: step.params } : {}),
+        ...(step.note ? { note: String(step.note) } : {}),
+        ...(step.choices ? { choices: normalizeChoices(step.choices) } : {}),
+        ...(commands.length ? { commands } : {})
+      };
+    })
+    .filter(Boolean);
+}
+
+function normalizeAnswers(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const answers = {};
+  for (const [key, raw] of Object.entries(value)) {
+    const text = String(raw ?? '').trim();
+    if (key && text) answers[key] = text.slice(0, 2000);
+  }
+  return answers;
 }
 
 function normalizeDecision(raw, { state, modeHint } = {}) {
@@ -132,29 +193,35 @@ function normalizeDecision(raw, { state, modeHint } = {}) {
   let mode = MODES.has(data.mode) ? data.mode : 'answer';
   if (modeHint && MODES.has(modeHint)) mode = modeHint;
 
-  const steps = normalizeSteps(data.plan?.steps);
+  const steps = normalizeSteps(data.plan?.steps, state);
   const questions = Array.isArray(data.questions)
     ? data.questions.map(String).filter(Boolean).filter(q => !q.toLowerCase().includes('region'))
     : [];
+  const answers = normalizeAnswers(data.answers);
 
-  // A plan without its required parameters is not executable. Ask for the
-  // missing non-region detail instead of guessing or silently using a default.
-  if (mode === 'plan') {
-    const missing = missingRequiredParams(steps);
-    if (missing.length) {
-      const moreQuestions = Array.from(new Set(missing.map(paramQuestion)));
-      const allQuestions = Array.from(new Set([...questions, ...moreQuestions]));
+  // A resume decision carries only answers to a paused wizard step. It must
+  // never invent a new plan or re-enable a read-only request.
+  if (mode === 'resume') {
+    if (!Object.keys(answers).length) {
+      const text = String(data.answer || '').trim();
+      if (!text) throw new Error('Resume decision contained no answers');
       return {
-        mode: 'clarify',
-        answer: `I need a bit more detail before I change anything: ${allQuestions.join(' ')}`,
-        region: state?.region || null,
-        readOnly: true,
-        serviceFocus: data.serviceFocus || null,
-        consoleTarget: null,
-        questions: allQuestions,
-        plan: null
+        mode: 'answer', answer: text, region: state?.region || null, readOnly: true,
+        serviceFocus: data.serviceFocus || null, consoleTarget: null,
+        questions, answers: {}, plan: null
       };
     }
+    return {
+      mode: 'resume',
+      answer: String(data.answer || '').trim(),
+      region: state?.region || null,
+      readOnly: true,
+      serviceFocus: data.serviceFocus || null,
+      consoleTarget: null,
+      questions,
+      answers,
+      plan: null
+    };
   }
 
   const hasMutation = steps.some(step => getAction(step.actionId)?.risk !== 'read');
@@ -191,18 +258,22 @@ function normalizeDecision(raw, { state, modeHint } = {}) {
     serviceFocus: data.serviceFocus || null,
     consoleTarget: data.consoleTarget || null,
     questions,
+    answers,
     plan: mode === 'plan' ? {
       summary: String(data.plan?.summary || 'Execute the requested AWS change.'),
       why: String(data.plan?.why || 'Least-privilege, cost-aware approach.'),
       matchedRule: String(data.plan?.matchedRule || 'custom'),
       cost,
       budgetUsd: Number(data.plan?.budgetUsd) || null,
+      guided: data.plan?.guided !== false,
       steps: safeSteps
     } : null
   };
 }
 
-export async function interpretPrompt({ cfg, prompt, state, logger = () => {}, chat } = {}) {
+export async function interpretPrompt({
+  cfg, prompt, state, logger = () => {}, chat, history = [], pendingQuestion = null, outcome = null
+} = {}) {
   const text = String(prompt || '').trim();
   if (!text) throw new Error('Empty prompt');
 
@@ -221,6 +292,15 @@ export async function interpretPrompt({ cfg, prompt, state, logger = () => {}, c
         role: 'user',
         content: [
           `User request: ${text}`,
+          '',
+          'RECENT CONVERSATION HISTORY (for complementary follow-ups only):',
+          JSON.stringify(Array.isArray(history) ? history.slice(-20) : []),
+          '',
+          'LAST AWS-VISIBLE OUTCOME:',
+          JSON.stringify(outcome || null),
+          '',
+          'PENDING QUESTION FROM A PAUSED WORKFLOW (answer with mode resume if this message answers it):',
+          JSON.stringify(pendingQuestion || null),
           '',
           'LIVE AWS CONSOLE STATE (authoritative):',
           JSON.stringify(stateView),

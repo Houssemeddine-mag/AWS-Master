@@ -22,7 +22,20 @@ if (/apiKey\s*=/.test(js) && /appendLog\([^)]*apiKey/.test(js)) {
   throw new Error('Terminal could echo the API key into the log');
 }
 
+// Guided decisions and the right-side account overview must be first-class UI.
+if (!html.includes('id="account-panel"') || !html.includes('id="analyze-account"')) {
+  throw new Error('Terminal has no account overview component');
+}
+if (!js.includes("case 'accountOverview'") || !js.includes('function renderAccount')) {
+  throw new Error('Terminal cannot render account overview updates');
+}
+if (!js.includes("case 'question'") || !js.includes('function renderQuestion')) {
+  throw new Error('Terminal cannot render guided step questions');
+}
+if (!js.includes("send('answer'")) throw new Error('Guided question has no answer path');
+
 console.log('[terminal] pinned region element PASS');
 console.log('[terminal] state refresh does not append AWS page/resource logs PASS');
 console.log('[terminal] provider selector + OpenRouter key field PASS');
+console.log('[terminal] guided question cards + account overview component PASS');
 console.log('[terminal] ALL PASS');

@@ -1,4 +1,5 @@
-import { getAction, renderCommands } from './actions/registry.js';
+import { getAction, renderStepCommands } from './actions/registry.js';
+import { pendingChoices, mergedParams, questionPayload } from './guidance.js';
 
 const describe = command => {
   const p = command.params || {};
@@ -9,8 +10,12 @@ const describe = command => {
   return '';
 };
 
+// Executes a plan one step at a time. When a step needs a human decision the
+// plan is paused, a question is broadcast to the terminal, and the same plan is
+// resumed from the next step after the answer is recorded.
 export async function executePlan(plan, bridge, cfg = {}) {
-  const results = [];
+  const results = Array.isArray(plan.results) ? plan.results : (plan.results = []);
+  const execution = plan.execution || (plan.execution = { stepIndex: 0 });
   const steps = Array.isArray(plan.steps) ? plan.steps : [];
 
   // Last line of defence: a decision marked read-only by the intent layer must
@@ -27,7 +32,8 @@ export async function executePlan(plan, bridge, cfg = {}) {
     return { ok: false, results, failedStep: mutatingIndex + 1, reason };
   }
 
-  for (const [index, step] of steps.entries()) {
+  for (let index = execution.stepIndex; index < steps.length; index++) {
+    const step = steps[index];
     const action = getAction(step.actionId || 'state.inspect');
     if (!action) {
       bridge.log('error', `Step ${index + 1}: unknown action "${step.actionId}"`);
@@ -41,10 +47,31 @@ export async function executePlan(plan, bridge, cfg = {}) {
       return { ok: false, results, failedStep: index + 1, reason: 'destructive blocked' };
     }
 
-    bridge.log('info', `Step ${index + 1}/${plan.steps.length}: ${action.label} [${action.service}]`);
+    // Ask before touching the wizard when this step needs a human choice.
+    const decisions = pendingChoices(step, action, plan, bridge.state);
+    if (decisions.length) {
+      const choice = decisions[0];
+      execution.stepIndex = index;
+      plan.status = 'waiting_for_user';
+      plan.pendingQuestion = questionPayload(plan, choice, index + 1, steps.length, decisions.length);
+      bridge.log('info', `Step ${index + 1}/${steps.length}: waiting for your decision — ${choice.question}`);
+      bridge.broadcastTerminal?.('question', plan.pendingQuestion);
+      return {
+        ok: false,
+        paused: true,
+        planId: plan.id,
+        question: plan.pendingQuestion,
+        results,
+        status: plan.status
+      };
+    }
+
+    plan.pendingQuestion = null;
+    bridge.log('info', `Step ${index + 1}/${steps.length}: ${action.label} [${action.service}]`);
 
     try {
-      const commands = renderCommands(action, step.params || {});
+      const params = mergedParams(step, plan);
+      const commands = renderStepCommands(action, step, params);
       for (const command of commands) {
         const detail = describe(command);
         bridge.log('info', `  ${command.action}${detail ? ` — ${detail}` : ''}`);
@@ -56,6 +83,7 @@ export async function executePlan(plan, bridge, cfg = {}) {
       bridge.setState(state);
       step.status = 'done';
       results.push({ step: index + 1, action: action.id, status: 'done' });
+      execution.stepIndex = index + 1;
       bridge.log('ok', `Verified: ${action.label}`);
     } catch (err) {
       step.status = 'failed';
@@ -68,5 +96,6 @@ export async function executePlan(plan, bridge, cfg = {}) {
   }
 
   plan.status = 'executed';
+  plan.pendingQuestion = null;
   return { ok: true, results };
 }

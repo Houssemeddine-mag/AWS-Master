@@ -9,6 +9,7 @@ const assertTexts = (...texts) => ({ action: 'assert', params: { texts } });
 
 const action = spec => ({
   requiredParams: [],
+  choices: [],
   approvalRequired: spec.risk === 'destructive',
   ...spec
 });
@@ -32,14 +33,24 @@ const inspect = action({
 const ec2Launch = action({
   id: 'ec2.instance.launch',
   service: 'ec2',
-  label: 'Launch t3.micro EC2 instance',
+  label: 'Launch a new EC2 instance',
   risk: 'create',
   requiredParams: ['instanceName'],
+  choices: [
+    { param: 'instanceName', question: 'What should I name the new EC2 instance?', kind: 'text', required: true },
+    { param: 'ami', question: 'Which AMI should the instance use?', kind: 'select', options: ['Amazon Linux 2023', 'Ubuntu Server 24.04 LTS', 'Debian 12'], default: 'Amazon Linux 2023', required: false },
+    { param: 'instanceType', question: 'Which instance type do you want?', kind: 'select', options: ['t3.micro (Free Tier)', 't3.small', 't3.medium'], default: 't3.micro (Free Tier)', required: false },
+    { param: 'keyPair', question: 'How should SSH access work?', kind: 'select', options: ['Create a new key pair', 'Use an existing key pair', 'No key pair'], default: 'Create a new key pair', required: false },
+    { param: 'securityGroup', question: 'Which security group should I attach?', kind: 'select', options: ['Default security group', 'Create a web security group (SSH + HTTP)'], default: 'Default security group', required: false }
+  ],
   commands: [
     click('Launch instance', 'Launch Instances', 'New instance'),
     waitFor('Name and tags', 15000),
     type('Name', '{{instanceName}}'),
-    click('t3.micro', 'Instance type'),
+    click('{{ami}}', 'Amazon Linux', 'Ubuntu', 'Debian', 'Quick start'),
+    click('{{instanceType}}', 't3.micro', 'Instance type'),
+    click('{{keyPair}}', 'Create a new key pair', 'Choose an existing key pair'),
+    click('{{securityGroup}}', 'Default security group', 'Select a security group'),
     click('Launch instance', 'Launch'),
     assertTexts('{{instanceName}}', 'Instances', 'i-')
   ]
@@ -196,11 +207,14 @@ const lambdaCreate = action({
   label: 'Create Lambda function',
   risk: 'create',
   requiredParams: ['functionName'],
+  choices: [
+    { param: 'runtime', question: 'Which Lambda runtime should I use?', kind: 'select', options: ['Node.js 20.x', 'Python 3.12', 'Java 21'], default: 'Node.js 20.x', required: false }
+  ],
   commands: [
     click('Create function', 'Create a function', 'Create'),
     waitFor('Basic information'),
     type('Function name', '{{functionName}}'),
-    click('Node.js', 'Runtime'),
+    click('{{runtime}}', 'Node.js', 'Runtime'),
     click('Create function', 'Create'),
     assertTexts('{{functionName}}', 'Function created')
   ]
@@ -771,6 +785,177 @@ const billingAlarm = action({
   ]
 });
 
+/* ---------- Additional guided resources ---------- */
+
+const rdsCreate = action({
+  id: 'rds.instance.create',
+  service: 'rds',
+  label: 'Create an RDS database instance',
+  risk: 'create',
+  requiredParams: ['dbIdentifier'],
+  choices: [
+    { param: 'engine', question: 'Which database engine should I use?', kind: 'select', options: ['PostgreSQL', 'MySQL', 'MariaDB'], default: 'PostgreSQL', required: false },
+    { param: 'instanceClass', question: 'Which DB instance class?', kind: 'select', options: ['db.t3.micro (Free Tier)', 'db.t3.small', 'db.t4g.micro'], default: 'db.t3.micro (Free Tier)', required: false },
+    { param: 'masterUsername', question: 'What master username should the database use?', kind: 'text', default: 'dbadmin', required: false }
+  ],
+  commands: [
+    click('Create database', 'Create DB instance'),
+    waitFor('Create DB instance', 15000),
+    click('{{engine}}', 'PostgreSQL', 'MySQL', 'Standard create'),
+    click('{{instanceClass}}', 'db.t3.micro', 'Burstable classes'),
+    type('DB instance identifier', '{{dbIdentifier}}'),
+    type('Master username', '{{masterUsername}}'),
+    click('Create database', 'Create DB instance'),
+    assertTexts('{{dbIdentifier}}', 'Databases', 'Available')
+  ]
+});
+
+const securityGroupCreate = action({
+  id: 'ec2.securityGroup.create',
+  service: 'ec2',
+  label: 'Create an EC2 security group',
+  risk: 'create',
+  requiredParams: ['groupName'],
+  choices: [
+    { param: 'groupName', question: 'What should I name the security group?', kind: 'text', required: true },
+    { param: 'vpc', question: 'Which VPC should contain the security group?', kind: 'select', options: ['Default VPC', 'Choose an existing VPC'], default: 'Default VPC', required: false }
+  ],
+  commands: [
+    click('Security groups'),
+    waitFor('Security group ID'),
+    click('Create security group'),
+    type('Security group name', '{{groupName}}'),
+    click('{{vpc}}', 'Default VPC'),
+    click('Create security group', 'Create'),
+    assertTexts('{{groupName}}', 'Security groups')
+  ]
+});
+
+const userPolicyAttach = action({
+  id: 'iam.user.policy.attach',
+  service: 'iam',
+  label: 'Attach an IAM policy to a user',
+  risk: 'config',
+  approvalRequired: true,
+  requiredParams: ['userName', 'policyName'],
+  commands: [
+    click('Users'),
+    click('{{userName}}'),
+    click('Add permissions', 'Attach policies'),
+    waitFor('Attach policies'),
+    click('{{policyName}}'),
+    click('Attach policy', 'Attach policies'),
+    assertTexts('{{userName}}', '{{policyName}}')
+  ]
+});
+
+const subscriptionCreate = action({
+  id: 'sns.subscription.create',
+  service: 'sns',
+  label: 'Create an SNS subscription',
+  risk: 'create',
+  requiredParams: ['topicName', 'protocol', 'endpoint'],
+  choices: [
+    { param: 'protocol', question: 'Which protocol should the subscription use?', kind: 'select', options: ['Email', 'HTTPS', 'SQS'], default: 'Email', required: false },
+    { param: 'endpoint', question: 'What endpoint should receive the notifications?', kind: 'text', required: true }
+  ],
+  commands: [
+    click('Topics'),
+    click('{{topicName}}'),
+    click('Create subscription'),
+    waitFor('Protocol'),
+    click('{{protocol}}'),
+    type('Endpoint', '{{endpoint}}'),
+    click('Create subscription', 'Create'),
+    assertTexts('{{topicName}}', '{{protocol}}')
+  ]
+});
+
+const queueDelete = destructive({
+  id: 'sqs.queue.delete',
+  service: 'sqs',
+  label: 'Delete an SQS queue',
+  requiredParams: ['queueName'],
+  commands: [
+    click('Queues'),
+    click('{{queueName}}'),
+    click('Delete', 'Delete queue'),
+    type('Type queue name', '{{queueName}}'),
+    click('Delete', 'Delete queue'),
+    assertTexts('Queues')
+  ]
+});
+
+const dashboardCreate = action({
+  id: 'cloudwatch.dashboard.create',
+  service: 'cloudwatch',
+  label: 'Create a CloudWatch dashboard',
+  risk: 'create',
+  requiredParams: ['dashboardName'],
+  commands: [
+    click('Dashboards'),
+    click('Create dashboard'),
+    waitFor('Dashboard name'),
+    type('Dashboard name', '{{dashboardName}}'),
+    click('Create dashboard', 'Create'),
+    assertTexts('Dashboards', '{{dashboardName}}')
+  ]
+});
+
+const ecsClusterCreate = action({
+  id: 'ecs.cluster.create',
+  service: 'ecs',
+  label: 'Create an ECS cluster',
+  risk: 'create',
+  requiredParams: ['clusterName'],
+  choices: [
+    { param: 'clusterName', question: 'What should I name the ECS cluster?', kind: 'text', required: true },
+    { param: 'capacity', question: 'Which capacity type should the cluster use?', kind: 'select', options: ['Serverless (Fargate)', 'EC2 instances', 'Only networking'], default: 'Serverless (Fargate)', required: false }
+  ],
+  commands: [
+    click('Clusters'),
+    click('Create cluster'),
+    waitFor('Cluster name'),
+    type('Cluster name', '{{clusterName}}'),
+    click('{{capacity}}', 'Networking only', 'Fargate'),
+    click('Create', 'Create cluster'),
+    assertTexts('Clusters', '{{clusterName}}')
+  ]
+});
+
+const hostedZoneCreate = action({
+  id: 'route53.hostedZone.create',
+  service: 'route53',
+  label: 'Create a Route 53 hosted zone',
+  risk: 'create',
+  requiredParams: ['domainName'],
+  choices: [
+    { param: 'domainName', question: 'Which domain name should the hosted zone use?', kind: 'text', required: true },
+    { param: 'zoneType', question: 'Should this be a public or private hosted zone?', kind: 'select', options: ['Public hosted zone', 'Private hosted zone'], default: 'Public hosted zone', required: false }
+  ],
+  commands: [
+    click('Hosted zones'),
+    click('Create hosted zone'),
+    waitFor('Domain name'),
+    type('Domain name', '{{domainName}}'),
+    click('{{zoneType}}', 'Public hosted zone'),
+    click('Create hosted zone', 'Create'),
+    assertTexts('Hosted zones', '{{domainName}}')
+  ]
+});
+
+// Generic fallback: when no dedicated adapter covers a resource, the model may
+// drive the live console wizard with browser commands read from the page.
+const browserSequence = action({
+  id: 'browser.sequence',
+  service: 'console',
+  label: 'Follow the live AWS console wizard',
+  risk: 'config',
+  approvalRequired: true,
+  dynamic: true,
+  commands: [{ action: 'getState', params: {} }]
+});
+
 const DEFAULT_POLICY = JSON.stringify({
   Version: '2012-10-17',
   Statement: [{ Effect: 'Allow', Action: 's3:GetObject', Resource: '*' }]
@@ -796,7 +981,12 @@ const ACTIONS = [
 
   alarmCreate, logGroupCreate, logRetention,
 
-  queueCreate, topicCreate, ruleCreate, secretCreate, billingAlarm
+  queueCreate, topicCreate, ruleCreate, secretCreate, billingAlarm,
+
+  rdsCreate, securityGroupCreate, userPolicyAttach, subscriptionCreate,
+  queueDelete, dashboardCreate, ecsClusterCreate, hostedZoneCreate,
+
+  browserSequence
 ];
 
 const byId = new Map(ACTIONS.map(item => [item.id, item]));
@@ -806,13 +996,15 @@ export function getAction(id) {
 }
 
 export function listActions() {
-  return ACTIONS.map(({ id, service, label, risk, requiredParams, approvalRequired, commands }) => ({
+  return ACTIONS.map(({ id, service, label, risk, requiredParams, choices, approvalRequired, dynamic, commands }) => ({
     id,
     service,
     label,
     risk,
     requiredParams,
+    choices,
     approvalRequired,
+    ...(dynamic ? { dynamic: true } : {}),
     commandCount: commands.length
   }));
 }
@@ -823,6 +1015,23 @@ export function renderCommands(action, params = {}) {
     functionName: 'agent-function',
     instanceName: 'agent-instance',
     instanceId: 'i-change-me',
+    ami: 'Amazon Linux 2023',
+    instanceType: 't3.micro (Free Tier)',
+    keyPair: 'Create a new key pair',
+    securityGroup: 'Default security group',
+    runtime: 'Node.js 20.x',
+    engine: 'PostgreSQL',
+    instanceClass: 'db.t3.micro (Free Tier)',
+    masterUsername: 'dbadmin',
+    groupName: 'agent-security-group',
+    vpc: 'Default VPC',
+    protocol: 'Email',
+    endpoint: 'user@example.com',
+    capacity: 'Serverless (Fargate)',
+    zoneType: 'Public hosted zone',
+    dashboardName: 'agent-dashboard',
+    clusterName: 'agent-cluster',
+    domainName: 'example.com',
     imageName: 'agent-image',
     volumeId: 'vol-change-me',
     snapshotName: 'agent-snapshot',
@@ -870,4 +1079,24 @@ export function renderCommands(action, params = {}) {
   };
 
   return action.commands.map(command => fill(command));
+}
+
+// Guided steps can carry model-provided browser commands for resources that
+// have no dedicated adapter. They were validated by the intent layer already.
+export function renderStepCommands(action, step, params = {}) {
+  if (action?.dynamic && Array.isArray(step?.commands) && step.commands.length) {
+    const values = { ...params };
+    const fill = value => {
+      if (typeof value === 'string') return value.replace(/\{\{(\w+)\}\}/g, (_, key) => String(values[key] ?? `{{${key}}}`));
+      if (Array.isArray(value)) return value.map(fill);
+      if (value && typeof value === 'object') {
+        const out = {};
+        for (const [key, val] of Object.entries(value)) out[key] = fill(val);
+        return out;
+      }
+      return value;
+    };
+    return step.commands.map(command => fill(command));
+  }
+  return renderCommands(action, params);
 }

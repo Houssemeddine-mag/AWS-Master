@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import { buildAccountOverview } from './account.js';
 
 const now = () => new Date().toISOString();
 const HIDDEN_LOG = /^(model:|docs:|cost:|warn: model|planning failed|new request:|user answers:|browser bridge connected|browser extension connected|terminal connected|backend started)/i;
@@ -18,6 +19,12 @@ export class Bridge extends EventEmitter {
     this.network = [];
     this.maxLogLines = maxLogLines;
     this.lastNetworkKey = '';
+    this.observed = {
+      regions: new Set(),
+      services: new Set(),
+      firstSeen: null,
+      connected: false
+    };
   }
 
   addExtension(ws) {
@@ -34,7 +41,8 @@ export class Bridge extends EventEmitter {
     this.sendTerminal(ws, 'snapshot', {
       logs: this.logs.slice(-100),
       state: this.state,
-      connected: !!this.extension
+      connected: !!this.extension,
+      accountOverview: this.accountOverview()
     });
   }
 
@@ -76,6 +84,7 @@ export class Bridge extends EventEmitter {
           break;
         case 'state':
           this.state = msg.data || null;
+          this._observeState(this.state);
           this.emit('state', this.state);
           break;
         case 'network':
@@ -109,10 +118,27 @@ export class Bridge extends EventEmitter {
     }
   }
 
+  _observeState(state) {
+    if (!state) return;
+    if (!this.observed.firstSeen) this.observed.firstSeen = new Date().toISOString();
+    if (state.region) this.observed.regions.add(state.region);
+    if (state.service) this.observed.services.add(state.service);
+  }
+
   setState(state) {
     this.state = state || null;
+    this._observeState(this.state);
     this.emit('state', this.state);
     this.broadcastTerminal('stateUpdate', this.state);
+  }
+
+  accountOverview() {
+    return buildAccountOverview(this.state, {
+      ...this.observed,
+      connected: Boolean(this.extension),
+      regions: this.observed.regions,
+      services: this.observed.services
+    });
   }
 
   request(action, params = {}, timeoutMs = 10000) {

@@ -1,4 +1,5 @@
 import { executePlan } from '../server/executor.js';
+import { recordAnswers } from '../server/guidance.js';
 
 const fakeState = {
   service: 'ec2',
@@ -68,4 +69,36 @@ const allowedDestructive = await executePlan(destructivePlan, bridge, {});
 if (!allowedDestructive.ok) throw new Error(`Explicitly approved destructive action failed: ${allowedDestructive.reason}`);
 if (calls[0] !== 'click') throw new Error(`Approved destructive action did not use browser commands: ${calls.join(', ')}`);
 console.log('[executor] explicitly approved destructive action runs PASS');
+
+const questions = [];
+const guidedBridge = {
+  state: fakeState,
+  log: () => {},
+  setState: () => {},
+  broadcastTerminal: (type, payload) => { if (type === 'question') questions.push(payload); },
+  request: async action => { calls.push(action); return action === 'getState' ? fakeState : { ok: true }; }
+};
+const guidedPlan = {
+  id: 'guided-plan',
+  request: 'create a security group',
+  status: 'approved',
+  guided: true,
+  steps: [{ label: 'Create security group', actionId: 'ec2.securityGroup.create', params: {} }]
+};
+calls.length = 0;
+const firstPause = await executePlan(guidedPlan, guidedBridge, {});
+if (!firstPause.paused || guidedPlan.status !== 'waiting_for_user') throw new Error('Guided step did not pause for a decision');
+if (firstPause.question.param !== 'groupName') throw new Error(`Wrong first decision: ${firstPause.question.param}`);
+if (calls.length) throw new Error('Browser commands ran before the first decision');
+recordAnswers(guidedPlan, { groupName: 'web-sg' });
+
+const secondPause = await executePlan(guidedPlan, guidedBridge, {});
+if (!secondPause.paused || secondPause.question.param !== 'vpc') throw new Error('Guided step did not ask the next decision');
+recordAnswers(guidedPlan, { vpc: 'Default VPC' });
+
+const completed = await executePlan(guidedPlan, guidedBridge, {});
+if (!completed.ok || guidedPlan.status !== 'executed') throw new Error(`Guided plan did not resume to completion: ${completed.reason}`);
+if (!calls.includes('click') || !calls.includes('type')) throw new Error('Resumed guided step did not use browser commands');
+if (questions.length !== 2) throw new Error(`Expected two decision questions, got ${questions.length}`);
+console.log('[executor] guided step pauses, asks, and resumes to completion PASS');
 console.log('[executor] ALL PASS');

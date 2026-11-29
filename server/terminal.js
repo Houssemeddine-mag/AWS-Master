@@ -15,6 +15,8 @@ const apiKeyInput = document.getElementById('api-key');
 const saveKeyBtn = document.getElementById('save-key');
 const keyStatus = document.getElementById('key-status');
 const regionEl = document.getElementById('region');
+const accountPanelEl = document.getElementById('account-panel');
+const analyzeBtn = document.getElementById('analyze-account');
 let modelCatalog = [];
 let visibleModels = [];
 let highlightIndex = 0;
@@ -46,6 +48,7 @@ function handle(type, payload) {
       logsEl.innerHTML = '';
       for (const entry of payload.logs || []) appendLog(entry.level, entry.message, entry.time);
       if (payload.state) renderState(payload.state);
+      if (payload.accountOverview) renderAccount(payload.accountOverview);
       break;
     case 'log':
       appendLog(payload.level, payload.message, payload.time);
@@ -66,6 +69,12 @@ function handle(type, payload) {
       break;
     case 'questions':
       renderQuestions(payload);
+      break;
+    case 'question':
+      renderQuestion(payload);
+      break;
+    case 'accountOverview':
+      renderAccount(payload);
       break;
     case 'done':
       appendLog('ok', payload.message || 'Execution finished.');
@@ -96,6 +105,97 @@ function renderState(state) {
   // The console region is pinned in the header. State refreshes must not spam
   // the log with resource lists; only user messages and AWS-visible events go there.
   if (state?.region) regionEl.textContent = `Region: ${state.region}`;
+}
+
+function accountSection(label, value, chips) {
+  const section = document.createElement('div');
+  section.className = 'account-section';
+  const heading = document.createElement('div');
+  heading.className = 'account-label';
+  heading.textContent = label;
+  const body = document.createElement('div');
+  body.className = 'account-value';
+  body.textContent = value || '—';
+  section.append(heading, body);
+  if (chips && chips.length) {
+    for (const chip of chips.slice(0, 12)) {
+      const item = document.createElement('span');
+      item.className = 'account-chip';
+      item.textContent = chip;
+      section.appendChild(item);
+    }
+  }
+  return section;
+}
+
+function renderAccount(overview) {
+  if (!overview) return;
+  accountPanelEl.innerHTML = '';
+  const title = document.createElement('h2');
+  title.textContent = 'AWS account overview';
+  accountPanelEl.appendChild(title);
+  accountPanelEl.appendChild(accountSection('Account', overview.account || 'Not visible on this page'));
+  accountPanelEl.appendChild(accountSection('Current region (live console)', overview.region || 'Not visible yet'));
+  accountPanelEl.appendChild(accountSection('Current service', overview.currentService));
+  accountPanelEl.appendChild(accountSection('Current page', overview.page));
+  accountPanelEl.appendChild(accountSection('Regions observed', overview.regionsSeen?.length ? '' : 'Only the live region is used', overview.regionsSeen));
+  accountPanelEl.appendChild(accountSection('Services observed', overview.servicesSeen?.length ? '' : 'None yet', overview.servicesSeen));
+  const resources = (overview.resourcesByType || []).map(item => `${item.type}: ${item.count}`).join('\n');
+  accountPanelEl.appendChild(accountSection(`Resources on this page (${overview.totalResources || 0})`, resources || 'No resources detected on this page'));
+  const statuses = (overview.statusSummary || []).map(item => `${item.status}: ${item.count}`).join(' · ');
+  accountPanelEl.appendChild(accountSection('Status summary', statuses));
+  const note = document.createElement('div');
+  note.className = 'account-note';
+  note.textContent = overview.note || '';
+  accountPanelEl.appendChild(note);
+  const stamp = document.createElement('div');
+  stamp.className = 'account-note';
+  stamp.textContent = overview.lastUpdated ? `Updated ${overview.lastUpdated.slice(11, 19)}` : '';
+  accountPanelEl.appendChild(stamp);
+}
+
+function renderQuestion(question) {
+  if (!question?.param) return;
+  appendLog('assistant', `AWS agent: ${question.question}`);
+  const extra = question.remaining > 1
+    ? `\n\n${question.remaining - 1} more decision(s) will follow in this step.`
+    : '';
+  const el = card(`Step ${question.stepIndex}/${question.totalSteps} — your decision`, question.question + extra);
+  const row = document.createElement('div');
+  row.className = 'row';
+  const submit = value => {
+    const text = String(value || '').trim();
+    if (!text) return;
+    send('answer', { planId: question.planId, answers: { [question.param]: text } });
+    el.remove();
+  };
+
+  if (question.kind === 'text' || !question.options || !question.options.length) {
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.placeholder = 'Your answer…';
+    const button = document.createElement('button');
+    button.className = 'primary';
+    button.textContent = 'Continue';
+    button.onclick = () => submit(input.value);
+    input.onkeydown = e => { if (e.key === 'Enter') button.click(); };
+    row.append(input, button);
+  } else {
+    for (const option of question.options) {
+      const button = document.createElement('button');
+      button.textContent = option;
+      button.onclick = () => submit(option);
+      row.appendChild(button);
+    }
+  }
+  if (question.default) {
+    const button = document.createElement('button');
+    button.className = 'primary';
+    button.textContent = `Use recommended: ${question.default}`;
+    button.onclick = () => submit(question.default);
+    row.appendChild(button);
+  }
+  el.appendChild(row);
 }
 
 function card(title, text) {
@@ -347,6 +447,7 @@ function submitTask() {
 sendBtn.onclick = submitTask;
 taskEl.onkeydown = e => { if (e.key === 'Enter') submitTask(); };
 refreshBtn.onclick = () => send('refreshState', {});
+analyzeBtn.onclick = () => send('analyzeAccount', {});
 modelBtn.onclick = () => {
   modelMenu.classList.toggle('hidden');
   if (!modelMenu.classList.contains('hidden')) {
