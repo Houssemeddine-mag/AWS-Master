@@ -34,8 +34,23 @@ if (!js.includes("case 'question'") || !js.includes('function renderQuestion')) 
 }
 if (!js.includes("send('answer'")) throw new Error('Guided question has no answer path');
 
+// Trust controls must be visible and cancellable from the terminal itself.
+if (!html.includes('id="stop-workflow"') || !js.includes("send('cancel'")) {
+  throw new Error('Terminal has no global workflow stop control');
+}
+if (!js.includes("case 'cancelled'") || !js.includes('function finishWorkflow')) {
+  throw new Error('Terminal does not clear workflow state when execution stops');
+}
+if (!js.includes("question.kind === 'confirmText'") || !js.includes('text !== question.expected')) {
+  throw new Error('Terminal does not enforce exact typed confirmations');
+}
+if (!js.includes("cancel.textContent = 'Stop workflow'")) {
+  throw new Error('Guided question cards have no cancel action');
+}
+
 console.log('[terminal] pinned region element PASS');
 console.log('[terminal] state refresh does not append AWS page/resource logs PASS');
 console.log('[terminal] provider selector + OpenRouter key field PASS');
 console.log('[terminal] guided question cards + account overview component PASS');
+console.log('[terminal] global stop, exact confirmations, and cancellation UI PASS');
 console.log('[terminal] ALL PASS');

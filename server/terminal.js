@@ -17,6 +17,7 @@ const keyStatus = document.getElementById('key-status');
 const regionEl = document.getElementById('region');
 const accountPanelEl = document.getElementById('account-panel');
 const analyzeBtn = document.getElementById('analyze-account');
+const stopBtn = document.getElementById('stop-workflow');
 let modelCatalog = [];
 let visibleModels = [];
 let highlightIndex = 0;
@@ -39,6 +40,20 @@ function connect() {
 
 function send(type, payload = {}) {
   if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type, payload }));
+}
+
+function setWorkflowActive(active) {
+  stopBtn.classList.toggle('hidden', !active);
+}
+
+function clearQuestionCards() {
+  for (const el of cardsEl.querySelectorAll('[data-question="1"]')) el.remove();
+}
+
+function finishWorkflow() {
+  setWorkflowActive(false);
+  clearQuestionCards();
+  activePlan = null;
 }
 
 function handle(type, payload) {
@@ -65,22 +80,31 @@ function handle(type, payload) {
       break;
     case 'plan':
       activePlan = payload;
+      setWorkflowActive(Boolean(payload.autoExecute) && !payload.blocked);
       renderPlan(payload);
       break;
     case 'questions':
       renderQuestions(payload);
       break;
     case 'question':
+      setWorkflowActive(true);
       renderQuestion(payload);
       break;
     case 'accountOverview':
       renderAccount(payload);
       break;
     case 'done':
+      finishWorkflow();
       appendLog('ok', payload.message || 'Execution finished.');
       break;
     case 'error':
+      finishWorkflow();
       appendLog('error', payload.message || 'Error');
+      break;
+    case 'cancelled':
+      finishWorkflow();
+      activePlan = null;
+      appendLog('warn', payload.message || 'Workflow stopped.');
       break;
     default:
       break;
@@ -160,17 +184,39 @@ function renderQuestion(question) {
   const extra = question.remaining > 1
     ? `\n\n${question.remaining - 1} more decision(s) will follow in this step.`
     : '';
-  const el = card(`Step ${question.stepIndex}/${question.totalSteps} — your decision`, question.question + extra);
+  const requirement = question.kind === 'confirmText' && question.expected
+    ? `\n\nType this exactly to continue: ${question.expected}`
+    : '';
+  const el = card(`Step ${question.stepIndex}/${question.totalSteps} — your decision`, question.question + extra + requirement);
+  el.dataset.question = '1';
   const row = document.createElement('div');
   row.className = 'row';
+  const error = document.createElement('span');
+  error.className = 'error';
   const submit = value => {
     const text = String(value || '').trim();
     if (!text) return;
+    if (question.kind === 'confirmText' && question.expected && text !== question.expected) {
+      error.textContent = `Type exactly: ${question.expected}`;
+      return;
+    }
     send('answer', { planId: question.planId, answers: { [question.param]: text } });
     el.remove();
   };
 
-  if (question.kind === 'text' || !question.options || !question.options.length) {
+  if (question.kind === 'confirmText') {
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.placeholder = `Type exactly: ${question.expected || 'confirmation'}`;
+    input.autocomplete = 'off';
+    input.spellcheck = false;
+    const button = document.createElement('button');
+    button.className = 'primary';
+    button.textContent = 'Confirm';
+    button.onclick = () => submit(input.value);
+    input.onkeydown = e => { if (e.key === 'Enter') button.click(); };
+    row.append(input, button, error);
+  } else if (question.kind === 'text' || !question.options || !question.options.length) {
     const input = document.createElement('input');
     input.type = 'text';
     input.placeholder = 'Your answer…';
@@ -179,7 +225,7 @@ function renderQuestion(question) {
     button.textContent = 'Continue';
     button.onclick = () => submit(input.value);
     input.onkeydown = e => { if (e.key === 'Enter') button.click(); };
-    row.append(input, button);
+    row.append(input, button, error);
   } else {
     for (const option of question.options) {
       const button = document.createElement('button');
@@ -187,14 +233,24 @@ function renderQuestion(question) {
       button.onclick = () => submit(option);
       row.appendChild(button);
     }
+    row.appendChild(error);
   }
-  if (question.default) {
+  if (question.default && question.kind !== 'confirmText') {
     const button = document.createElement('button');
     button.className = 'primary';
     button.textContent = `Use recommended: ${question.default}`;
     button.onclick = () => submit(question.default);
     row.appendChild(button);
   }
+  const cancel = document.createElement('button');
+  cancel.className = 'danger';
+  cancel.textContent = 'Stop workflow';
+  cancel.onclick = () => {
+    send('cancel', { planId: question.planId });
+    el.remove();
+    finishWorkflow();
+  };
+  row.appendChild(cancel);
   el.appendChild(row);
 }
 
@@ -218,6 +274,10 @@ function renderPlan(plan) {
     `Plan: ${plan.summary}`,
     `Why: ${plan.why}`,
     `Cost: $${plan.cost.min}–$${plan.cost.max}/month`,
+    ...(Number.isFinite(Number(plan.spendLimitUsd))
+      ? [`Hard cap: $${Number(plan.spendLimitUsd).toFixed(2)}/month`]
+      : []),
+    ...(plan.blockReason ? [`Blocked: ${plan.blockReason}`] : []),
     ...(hasDestructive ? ['⚠ This plan includes destructive steps.'] : []),
     ...(plan.costVerified?.lines?.length
       ? [`Verified: ${plan.costVerified.lines.map(l => `${l.service} ${l.item} $${l.monthly}/mo`).join(' · ')}`]
@@ -225,14 +285,17 @@ function renderPlan(plan) {
     'Steps:',
     ...plan.steps.map((s, i) => `  ${i + 1}. ${s.label}${s.risk && s.risk !== 'read' ? ` [${s.risk}]` : ''}`)
   ].join('\n');
-  const title = plan.autoExecute
-    ? 'Executing now'
-    : needsApproval
-      ? 'Plan — approval required'
-      : 'Plan — awaiting approval';
+  const title = plan.status === 'blocked'
+    ? 'Plan — blocked by hard policy'
+    : plan.autoExecute
+      ? 'Executing now'
+      : needsApproval
+        ? 'Plan — approval required'
+        : 'Plan — awaiting approval';
   const el = card(title, text);
   const row = document.createElement('div');
   row.className = 'row';
+  if (plan.status === 'blocked') return el;
   if (plan.autoExecute) {
     appendLog('ok', 'AWS agent: I’m carrying out this change now.');
     return el;
@@ -240,7 +303,12 @@ function renderPlan(plan) {
   const approve = document.createElement('button');
   approve.className = 'primary';
   approve.textContent = 'Approve & execute';
-  approve.onclick = () => { send('approve', { id: plan.id, approved: true }); el.remove(); activePlan = null; };
+  approve.onclick = () => {
+    send('approve', { id: plan.id, approved: true });
+    setWorkflowActive(true);
+    el.remove();
+    activePlan = null;
+  };
   const decline = document.createElement('button');
   decline.className = 'danger';
   decline.textContent = 'Not yet — ask me';
@@ -448,6 +516,10 @@ sendBtn.onclick = submitTask;
 taskEl.onkeydown = e => { if (e.key === 'Enter') submitTask(); };
 refreshBtn.onclick = () => send('refreshState', {});
 analyzeBtn.onclick = () => send('analyzeAccount', {});
+stopBtn.onclick = () => {
+  send('cancel', activePlan ? { id: activePlan.id } : {});
+  finishWorkflow();
+};
 modelBtn.onclick = () => {
   modelMenu.classList.toggle('hidden');
   if (!modelMenu.classList.contains('hidden')) {

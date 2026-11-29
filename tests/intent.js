@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { interpretPrompt } from '../server/intent.js';
 import { loadConfig } from '../server/config.js';
 
@@ -144,9 +145,58 @@ const rejectedNavigate = await interpretPrompt({
 }).catch(err => err);
 if (!(rejectedNavigate instanceof Error)) throw new Error('Model-invented region survived navigation validation');
 
+const unverifiedSequence = await interpretPrompt({
+  cfg,
+  prompt: 'create a widget',
+  state,
+  chat: async () => JSON.stringify({
+    mode: 'plan',
+    readOnly: false,
+    plan: {
+      summary: 'Use the wizard',
+      steps: [{
+        label: 'Widget wizard',
+        actionId: 'browser.sequence',
+        commands: [{ action: 'click', params: { candidates: ['Create widget'] } }]
+      }]
+    }
+  })
+}).catch(err => err);
+if (!(unverifiedSequence instanceof Error)) throw new Error('Generic wizard without visible verification survived validation');
+
+const verifiedSequence = await interpretPrompt({
+  cfg,
+  prompt: 'create a widget',
+  state,
+  chat: async () => JSON.stringify({
+    mode: 'plan',
+    readOnly: false,
+    plan: {
+      summary: 'Use the wizard',
+      steps: [{
+        label: 'Widget wizard',
+        actionId: 'browser.sequence',
+        commands: [
+          { action: 'click', params: { candidates: ['Create widget'] } },
+          { action: 'assert', params: { texts: ['Widgets', 'Created'] } }
+        ]
+      }]
+    }
+  })
+});
+if (verifiedSequence.plan?.steps.length !== 1) throw new Error('Verified generic wizard step was dropped');
+
+const indexSource = fs.readFileSync(new URL('../server/index.js', import.meta.url), 'utf8');
+if (!indexSource.includes('pendingQuestionForModel(paused.pendingQuestion)')
+  || !indexSource.includes('userAnswersOnly(decision.answers)')) {
+  throw new Error('Model prompt boundary does not hide or reject safety confirmations');
+}
+
 console.log('[intent] missing parameter stays guided for step-by-step questions PASS');
 console.log('[intent] conversation history + resume answer PASS');
 console.log('[intent] generic wizard navigation is pinned to the live region PASS');
+console.log('[intent] generic wizard requires visible-result verification PASS');
+console.log('[intent] safety confirmations are hidden from the model PASS');
 console.log('[intent] LLM answer decision PASS');
 console.log('[intent] action plan + console region PASS');
 console.log('[intent] read-only mutation blocked PASS');

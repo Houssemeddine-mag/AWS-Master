@@ -70,6 +70,10 @@ export function loadConfig() {
     cfg.model.baseUrl = process.env.OPENCODE_BASE_URL;
   }
   if (process.env.AGENT_MODEL) cfg.model.model = process.env.AGENT_MODEL;
+  if (process.env.AGENT_SPEND_CAP_USD) {
+    const cap = Number(process.env.AGENT_SPEND_CAP_USD);
+    if (Number.isFinite(cap) && cap > 0) cfg.approval.spendCapUsdPerPlan = cap;
+  }
 
   // Old configs used provider "opencode" for the Zen catalog through the local
   // client. Keep that behavior, but make Zen the explicit provider by default.

@@ -1,11 +1,13 @@
 import { executePlan } from '../server/executor.js';
-import { recordAnswers } from '../server/guidance.js';
+import { recordAnswers, pendingQuestionForModel, userAnswersOnly } from '../server/guidance.js';
 
 const fakeState = {
+  url: 'https://us-east-1.console.aws.amazon.com/ec2/home?region=us-east-1#Instances:',
   service: 'ec2',
   region: 'us-east-1',
   account: '123456789012',
-  resources: [{ type: 'ec2', id: 'i-0abc1234def56789', status: 'running' }]
+  resources: [{ type: 'ec2', id: 'i-0abc1234def56789', status: 'running' }],
+  ts: Date.now()
 };
 
 // Simulate a stale/bypassed plan that still contains the EC2 launch adapter.
@@ -22,18 +24,19 @@ const unsafePlan = {
 
 const calls = [];
 const bridge = {
+  state: fakeState,
   log: () => {},
-  setState: () => {},
-  request: async action => {
-    calls.push(action);
-    return fakeState;
+  setState: state => { bridge.state = state; },
+  request: async (action, params) => {
+    calls.push({ action, params });
+    return action === 'getState' ? fakeState : { ok: true };
   }
 };
 
 const blocked = await executePlan(unsafePlan, bridge, {});
 if (blocked.ok) throw new Error('Read-only plan with a mutating step was executed');
 if (!/read-only/i.test(blocked.reason)) throw new Error(`Wrong block reason: ${blocked.reason}`);
-if (calls.length) throw new Error(`Browser commands were attempted before the block: ${calls.join(', ')}`);
+if (calls.length) throw new Error(`Browser commands were attempted before the block: ${calls.map(c => c.action).join(', ')}`);
 if (unsafePlan.status !== 'blocked') throw new Error('Unsafe plan was not marked blocked');
 console.log('[executor] read-only mutating plan blocked before browser commands PASS');
 
@@ -46,40 +49,99 @@ const safePlan = {
 calls.length = 0;
 const safe = await executePlan(safePlan, bridge, {});
 if (!safe.ok) throw new Error(`Inspection-only plan failed: ${safe.reason}`);
-if (calls.some(action => action !== 'getState')) throw new Error(`Inspection plan used non-read commands: ${calls.join(', ')}`);
+if (calls.some(call => call.action !== 'getState')) throw new Error(`Inspection plan used non-read commands: ${calls.map(c => c.action).join(', ')}`);
 console.log('[executor] inspection-only plan executes with reads only PASS');
 
-const destructivePlan = {
+const destructivePlan = () => ({
   id: 'destructive-plan',
   request: 'terminate the instance',
   status: 'approved',
   steps: [{ label: 'Terminate instance', actionId: 'ec2.instance.terminate', params: { instanceId: 'i-0abc1234def56789' } }]
-};
+});
 calls.length = 0;
-const blockedDestructive = await executePlan(destructivePlan, bridge, {});
+const blockedDestructive = await executePlan(destructivePlan(), bridge, {});
 if (blockedDestructive.ok) throw new Error('Destructive action executed without explicit approval');
-if (calls.length) throw new Error(`Destructive browser commands were attempted before approval: ${calls.join(', ')}`);
+if (calls.length) throw new Error(`Destructive browser commands were attempted before approval: ${calls.map(c => c.action).join(', ')}`);
 if (!/destructive/i.test(blockedDestructive.reason)) throw new Error(`Wrong destructive block reason: ${blockedDestructive.reason}`);
 console.log('[executor] destructive action blocked before explicit approval PASS');
 
-destructivePlan.status = 'approved';
-destructivePlan.allowDestructive = true;
+const awaitingConfirmation = destructivePlan();
+awaitingConfirmation.allowDestructive = true;
 calls.length = 0;
-const allowedDestructive = await executePlan(destructivePlan, bridge, {});
+const confirmationPause = await executePlan(awaitingConfirmation, bridge, {});
+if (!confirmationPause.paused || confirmationPause.question.kind !== 'confirmText') {
+  throw new Error('Destructive step did not pause for a typed confirmation');
+}
+if (confirmationPause.question.expected !== 'i-0abc1234def56789') {
+  throw new Error('Typed confirmation did not require the exact resource');
+}
+if ('expected' in (pendingQuestionForModel(confirmationPause.question) || {})) {
+  throw new Error('Model was given the exact safety confirmation text');
+}
+if (Object.keys(userAnswersOnly({ __confirmDestructive: 'i-0abc1234def56789', groupName: 'web-sg' })).join(',') !== 'groupName') {
+  throw new Error('Model-generated safety answers were not rejected');
+}
+if (calls.some(call => call.action === 'click' || call.action === 'type')) {
+  throw new Error('Browser mutation ran before typed confirmation');
+}
+console.log('[executor] destructive typed confirmation is required PASS');
+
+recordAnswers(awaitingConfirmation, { __confirmDestructive: 'DELETE' });
+calls.length = 0;
+const wrongConfirmation = await executePlan(awaitingConfirmation, bridge, {});
+if (wrongConfirmation.ok) throw new Error('Wrong typed confirmation was accepted');
+if (!/confirmation/i.test(wrongConfirmation.reason)) throw new Error(`Wrong confirmation block reason: ${wrongConfirmation.reason}`);
+if (calls.some(call => call.action === 'click' || call.action === 'type')) {
+  throw new Error('Browser mutation ran after an incorrect typed confirmation');
+}
+console.log('[executor] incorrect typed confirmation blocks all mutations PASS');
+
+recordAnswers(awaitingConfirmation, { __confirmDestructive: 'i-0abc1234def56789' });
+calls.length = 0;
+const allowedDestructive = await executePlan(awaitingConfirmation, bridge, {});
 if (!allowedDestructive.ok) throw new Error(`Explicitly approved destructive action failed: ${allowedDestructive.reason}`);
-if (calls[0] !== 'click') throw new Error(`Approved destructive action did not use browser commands: ${calls.join(', ')}`);
-console.log('[executor] explicitly approved destructive action runs PASS');
+if (!calls.some(call => call.action === 'click')) throw new Error(`Approved destructive action did not use browser commands: ${calls.map(c => c.action).join(', ')}`);
+console.log('[executor] approved destructive action runs after exact confirmation PASS');
+
+const staleState = { ...fakeState, region: 'eu-west-1', url: 'https://eu-west-1.console.aws.amazon.com/ec2/home?region=eu-west-1#Instances:' };
+const staleBridge = {
+  state: staleState,
+  log: () => {},
+  setState: state => { staleBridge.state = state; },
+  request: async action => (action === 'getState' ? staleState : { ok: true })
+};
+const stalePlan = {
+  id: 'stale-plan',
+  request: 'terminate the instance',
+  status: 'approved',
+  allowDestructive: true,
+  region: 'us-east-1',
+  answers: { __confirmDestructive: 'i-0abc1234def56789' },
+  steps: [{ label: 'Terminate instance', actionId: 'ec2.instance.terminate', params: { instanceId: 'i-0abc1234def56789' } }]
+};
+calls.length = 0;
+const stale = await executePlan(stalePlan, staleBridge, {});
+if (stale.ok) throw new Error('Mutating step ran on a stale/foreign-region console state');
+if (!/stale|region/i.test(stale.reason)) throw new Error(`Wrong stale-state reason: ${stale.reason}`);
+if (calls.some(call => call.action === 'click' || call.action === 'type')) {
+  throw new Error('Browser mutation ran on stale state');
+}
+console.log('[executor] stale/foreign region guard blocks mutations PASS');
 
 const questions = [];
 const guidedBridge = {
   state: fakeState,
   log: () => {},
-  setState: () => {},
+  setState: state => { guidedBridge.state = state; },
   broadcastTerminal: (type, payload) => { if (type === 'question') questions.push(payload); },
-  request: async action => { calls.push(action); return action === 'getState' ? fakeState : { ok: true }; }
+  request: async action => {
+    calls.push({ action });
+    return action === 'getState' ? fakeState : { ok: true };
+  }
 };
 const guidedPlan = {
   id: 'guided-plan',
+  region: 'us-east-1',
   request: 'create a security group',
   status: 'approved',
   guided: true,
@@ -89,7 +151,7 @@ calls.length = 0;
 const firstPause = await executePlan(guidedPlan, guidedBridge, {});
 if (!firstPause.paused || guidedPlan.status !== 'waiting_for_user') throw new Error('Guided step did not pause for a decision');
 if (firstPause.question.param !== 'groupName') throw new Error(`Wrong first decision: ${firstPause.question.param}`);
-if (calls.length) throw new Error('Browser commands ran before the first decision');
+if (calls.some(call => call.action === 'click' || call.action === 'type')) throw new Error('Browser commands ran before the first decision');
 recordAnswers(guidedPlan, { groupName: 'web-sg' });
 
 const secondPause = await executePlan(guidedPlan, guidedBridge, {});
@@ -98,7 +160,7 @@ recordAnswers(guidedPlan, { vpc: 'Default VPC' });
 
 const completed = await executePlan(guidedPlan, guidedBridge, {});
 if (!completed.ok || guidedPlan.status !== 'executed') throw new Error(`Guided plan did not resume to completion: ${completed.reason}`);
-if (!calls.includes('click') || !calls.includes('type')) throw new Error('Resumed guided step did not use browser commands');
+if (!calls.some(call => call.action === 'click') || !calls.some(call => call.action === 'type')) throw new Error('Resumed guided step did not use browser commands');
 if (questions.length !== 2) throw new Error(`Expected two decision questions, got ${questions.length}`);
 console.log('[executor] guided step pauses, asks, and resumes to completion PASS');
 console.log('[executor] ALL PASS');

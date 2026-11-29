@@ -35,6 +35,15 @@ for (const meta of listActions()) {
     }
   }
 
+  // Every built-in mutating adapter must prove the result from the live page.
+  // Dynamic browser.sequence commands are validated for an assert in intent.js.
+  if (full.risk !== 'read' && !full.dynamic) {
+    const hasAssert = full.commands.some(command => command.action === 'assert'
+      && Array.isArray(command.params?.texts)
+      && command.params.texts.length > 0);
+    if (!hasAssert) throw new Error(`Mutating action ${meta.id} has no visible-result assertion`);
+  }
+
   // Every template placeholder must have a safe default, even when the model
   // omits an optional parameter. Required parameters are validated separately.
   const defaultRendered = JSON.stringify(renderCommands(full, {}));

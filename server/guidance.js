@@ -57,9 +57,57 @@ function normalizeChoice(choice, action) {
     kind: String(choice.kind || 'text'),
     ...(choice.options ? { options: choice.options.map(String) } : {}),
     ...(choice.default !== undefined ? { default: String(choice.default) } : {}),
+    ...(choice.expected !== undefined ? { expected: String(choice.expected) } : {}),
     ...(choice.resourceType ? { resourceType: choice.resourceType } : {}),
     required: choice.required !== false
   };
+}
+
+function resourceValue(step, action, plan) {
+  const params = { ...(step?.params || {}), ...(plan?.answers || {}) };
+  for (const param of action?.requiredParams || []) {
+    if (params[param] !== undefined && String(params[param]).trim()) return String(params[param]).trim();
+  }
+  return null;
+}
+
+export function safetyConfirmations(step, action, plan) {
+  const out = [];
+  if (action?.risk === 'destructive') {
+    const target = resourceValue(step, action, plan);
+    out.push({
+      param: '__confirmDestructive',
+      question: target
+        ? `This permanently changes ${target}. Type the exact resource value to confirm.`
+        : 'This is a destructive change. Type DELETE to confirm.',
+      kind: 'confirmText',
+      expected: target || 'DELETE',
+      required: true
+    });
+  }
+  if (action?.id === 'iam.accessKey.create') {
+    out.push({
+      param: '__confirmAccessKey',
+      question: 'This creates a long-lived AWS credential. Type CREATE ACCESS KEY to confirm.',
+      kind: 'confirmText',
+      expected: 'CREATE ACCESS KEY',
+      required: true
+    });
+  }
+  if (action?.id === 'iam.policy.create') {
+    const policy = String(step?.params?.policyJson ?? plan?.answers?.policyJson ?? '');
+    // The adapter's fallback policy is broad, so omission also needs confirmation.
+    if (!policy || /"(?:Resource|Action)"\s*:\s*"\*"/i.test(policy)) {
+      out.push({
+        param: '__confirmBroadPolicy',
+        question: 'This policy contains a wildcard. Type I UNDERSTAND to accept the broad permissions.',
+        kind: 'confirmText',
+        expected: 'I UNDERSTAND',
+        required: true
+      });
+    }
+  }
+  return out;
 }
 
 export function choicesForStep(step, action, state) {
@@ -75,6 +123,9 @@ export function choicesForStep(step, action, state) {
   for (const param of action?.requiredParams || []) {
     if (!combined.has(param)) combined.set(param, generatedChoice(param, action));
   }
+  for (const choice of safetyConfirmations(step, action, {})) {
+    combined.set(choice.param, normalizeChoice(choice, action));
+  }
 
   return Array.from(combined.values()).map(choice => ({
     ...choice,
@@ -86,7 +137,13 @@ export function pendingChoices(step, action, plan, state) {
   const answers = plan?.answers || {};
   const params = step?.params || {};
   const guided = plan?.guided !== false;
-  return choicesForStep(step, action, state).filter(choice => {
+  const combined = new Map(choicesForStep(step, action, state).map(choice => [choice.param, choice]));
+  for (const choice of safetyConfirmations(step, action, plan)) {
+    const normalized = normalizeChoice(choice, action);
+    if (!answers[normalized.param]) combined.set(normalized.param, normalized);
+  }
+
+  return Array.from(combined.values()).filter(choice => {
     const supplied = params[choice.param] ?? answers[choice.param];
     if (supplied !== undefined && supplied !== null && String(supplied).trim() !== '') return false;
     if (!choice.required && !guided) return false;
@@ -95,7 +152,9 @@ export function pendingChoices(step, action, plan, state) {
 }
 
 export function mergedParams(step, plan) {
-  return { ...(step?.params || {}), ...(plan?.answers || {}) };
+  const params = { ...(step?.params || {}), ...(plan?.answers || {}) };
+  for (const key of Object.keys(params)) if (key.startsWith('__')) delete params[key];
+  return params;
 }
 
 export function recordAnswers(plan, answers) {
@@ -122,6 +181,25 @@ export function questionPayload(plan, choice, stepIndex, totalSteps, remaining) 
     question: choice.question,
     kind: choice.kind,
     options: choice.options || [],
-    default: choice.default !== undefined ? choice.default : null
+    ...(choice.default !== undefined ? { default: choice.default } : {}),
+    ...(choice.expected !== undefined ? { expected: choice.expected } : {})
   };
+}
+
+// The terminal needs the exact confirmation text to validate what the human
+// types. The model must never see it, or it could manufacture that answer.
+export function pendingQuestionForModel(question) {
+  if (!question) return null;
+  const { expected, ...safe } = question;
+  return safe;
+}
+
+// Safety confirmations are synthetic params. They may only be answered through
+// the terminal's explicit confirmation box, never inferred by the model.
+export function userAnswersOnly(answers) {
+  const out = {};
+  for (const [key, value] of Object.entries(answers || {})) {
+    if (!String(key).startsWith('__')) out[key] = value;
+  }
+  return out;
 }

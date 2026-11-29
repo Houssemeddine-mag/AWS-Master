@@ -44,7 +44,13 @@ Deliberately excluded: AWS Cost Explorer API (AWS bills per request). The model 
 - Model can inspect browser state, AWS docs, recent updates, allowed actions, and live price quotes
 - Model output is schema-validated; unknown/destructive actions are dropped before any plan is shown
 - The model never executes anything directly; the local executor runs validated UI actions
-- Low-risk changes inside the spend cap start automatically; destructive/expensive changes stay approval-gated
+- Low-risk changes inside the hard spend cap start automatically; destructive/expensive changes stay approval-gated
+- A hard configured cap (`AGENT_SPEND_CAP_USD`, default `$5/month`) is the ceiling even if a prompt asks for a larger budget; there is no budget-override loophole
+- Destructive, credential-creating, and broad-IAM steps require an exact typed confirmation in the terminal; the confirmation text is hidden from the model, so it cannot self-answer and a plain “yes” is never accepted
+- Every workflow has a global **Stop workflow** button and question-card cancel action: cancellation stops all further browser commands immediately at the next guard point
+- Mutating steps re-read the live console before acting; stale state, a different region, or leaving the AWS console blocks the change before any click is sent
+- Clicks resolve only to visible, unambiguous elements; AWS forms are cleared before typing, and every built-in mutating adapter must assert visible proof of success
+- An append-only, locally redacted audit trail records prompts, decisions, approvals, cancellations, and results in `data/audit.jsonl` (gitignored); API keys, secrets, values, and full account IDs are scrubbed
 - Chat-style terminal: direct questions get direct answers from the live console; change requests execute
 - AWS console reader traverses shadow DOM and same-origin iframes, so it can see real resource tables, statuses, region, and account ID
 - Noisy console notification/telemetry API errors are filtered out; only meaningful AWS events are shown
@@ -126,6 +132,7 @@ curl http://127.0.0.1:8787/api/browser/status
 ```powershell
 $env:AGENT_TEST_DECISIONS = Get-Content 'tests/fixtures/decisions.json' -Raw
 $env:AGENT_PORT = '8788'
+$env:AGENT_SPEND_CAP_USD = '10'
 node server/index.js
 
 # In another shell:
@@ -135,21 +142,10 @@ node tests/guided-smoke.js
 ```
 
 ```bash
-node tests/docs.js
-node tests/cost.js
-node tests/agent.js
-node tests/actions.js
-node tests/conversation.js
-node tests/intent.js
-node tests/executor.js
-node tests/account.js
-node tests/probe-readstate.js
-node tests/opencode-safe-agent.js
-node tests/terminal.js
-node tests/model-zen.js
-node tests/model-openrouter.js
-node tests/opencode-live.js
+npm test
 ```
+
+`npm test` runs the deterministic offline suite, including hard-cap, typed-confirmation, stale-state, cancellation, audit-redaction, and assertion checks. `node tests/opencode-live.js` remains a separate opt-in live-model probe.
 
 Lists available action adapters:
 
@@ -176,6 +172,8 @@ curl "http://127.0.0.1:8787/api/cost?id=PLAN_ID"
 - `POST /api/task` — `{ "prompt": "..." }` → returns answer, plan, or a paused question
 - `POST /api/approve` — `{ "id": "...", "approved": true, "answers": "..." }`
 - `POST /api/answer` — `{ "planId": "...", "answers": { "instanceType": "t3.small" } }` → resumes a paused guided step
+- `POST /api/cancel` — `{ "planId": "..." }` → stops a workflow before the next browser command
+- `GET /api/audit?n=50` — recent redacted local audit events
 - `GET /api/account/overview` — passive account facts from the logged-in console
 - `GET /api/models` — model catalog for the active provider (Zen or OpenRouter)
 - `POST /api/model/config` — `{ "provider": "openrouter", "apiKey": "sk-or-..." }`; never returns the key

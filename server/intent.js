@@ -35,6 +35,8 @@ Hard rules:
 - If a PENDING QUESTION exists and the user's message answers it or continues that
   workflow, use mode "resume" with an "answers" object mapping each param to the
   user's value. If they start a different task, ignore the pending question.
+  Never invent or fill in a safety confirmation (a param starting with "__"):
+  the model cannot answer those; the terminal's exact confirmation box must.
 - A plan is guided by default. Fill in every parameter you already know from the
   prompt, live state, history, or prior answers. Do NOT use mode "clarify" just
   because a parameter is missing: keep the plan and let the guided executor ask
@@ -46,6 +48,7 @@ Hard rules:
   Supply "commands" (an array of browser actions read from LIVE interactives) and
   "choices" (human decision points). Only these browser actions are allowed:
   ping, scan, getState, click, type, scroll, screenshot, waitFor, assert, navigate.
+  Every browser.sequence must end with an assert command containing visible proof of the result.
   A navigate URL must not contain a region other than state.region.
 - Be an excellent AWS engineer: prefer least privilege, cheapest adequate design, and current AWS behaviour.
 - Do not invent resource IDs, statuses, spend, or account details. Use only the supplied live state, docs, and history.
@@ -164,8 +167,14 @@ function normalizeSteps(value, state) {
     .filter(step => step && getAction(step.actionId))
     .map(step => {
       const commands = normalizeCommands(step.commands, state);
-      // A generic wizard step without valid browser commands is not executable.
-      if (step.actionId === 'browser.sequence' && !commands.length) return null;
+      // A generic wizard step must end with a real verification, otherwise
+      // "done" would be an unverified guess.
+      if (step.actionId === 'browser.sequence') {
+        const verified = commands.some(command => command.action === 'assert'
+          && ((Array.isArray(command.params.texts) && command.params.texts.some(Boolean))
+            || Boolean(command.params.text)));
+        if (!commands.length || !verified) return null;
+      }
       return {
         label: String(step.label || step.actionId),
         actionId: step.actionId,

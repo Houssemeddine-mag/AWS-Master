@@ -7,6 +7,7 @@
 <style>
   :root { color-scheme: dark; --bg:#0b0f14; --panel:#111820; --line:#1f2a36; --fg:#d7e2ee; --dim:#7f91a5; --ok:#4ade80; --warn:#fbbf24; --err:#f87171; --accent:#60a5fa; }
   * { box-sizing:border-box; }
+  .hidden { display:none !important; }
   body { margin:0; background:var(--bg); color:var(--fg); font:13px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace; height:100vh; display:flex; flex-direction:column; }
   header { display:flex; align-items:center; gap:10px; padding:10px 14px; background:var(--panel); border-bottom:1px solid var(--line); }
   header h1 { font-size:13px; margin:0; font-weight:600; letter-spacing:.02em; }
@@ -71,6 +72,7 @@
   <h1>AWS Agent</h1>
   <span id="region" class="region" title="Pinned from the active AWS console tab">Region: reading…</span>
   <span class="spacer"></span>
+  <button id="stop-workflow" class="danger hidden" title="Stop the current workflow before any further browser commands">Stop workflow</button>
   <button id="model-btn" class="model-btn" title="Change model or provider">Models…</button>
   <button id="analyze-account" title="Re-read the logged-in console and refresh account information">Analyze account</button>
   <button id="refresh">Refresh state</button>

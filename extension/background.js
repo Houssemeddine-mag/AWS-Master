@@ -353,31 +353,72 @@ function findTargetInPage(target) {
   const clean = value => (value || '').replace(/\s+/g, ' ').trim().toLowerCase();
   const needle = clean(target);
   if (!needle) return null;
-  const nodes = [];
-  const seen = new WeakSet();
-  const walk = root => {
-    if (!root || seen.has(root)) return;
-    seen.add(root);
-    if (!root.querySelectorAll) return;
-    for (const el of root.querySelectorAll('button,a,input,select,[role="button"],[role="tab"],[tabindex]')) nodes.push(el);
-    for (const el of root.querySelectorAll('*')) if (el.shadowRoot) walk(el.shadowRoot);
-    if (root.documentElement) {
-      for (const frame of root.querySelectorAll('iframe')) {
-        try { if (frame.contentDocument) walk(frame.contentDocument); } catch { /* ignore */ }
+
+  const collect = () => {
+    const nodes = [];
+    const seen = new WeakSet();
+    const walk = (root, offsetX, offsetY) => {
+      if (!root || seen.has(root)) return;
+      seen.add(root);
+      if (!root.querySelectorAll) return;
+      const selector = 'button,a,input,select,textarea,[role="button"],[role="tab"],[tabindex]';
+      for (const el of root.querySelectorAll(selector)) nodes.push({ el, offsetX, offsetY });
+      for (const el of root.querySelectorAll('*')) if (el.shadowRoot) walk(el.shadowRoot, offsetX, offsetY);
+      if (root.documentElement) {
+        for (const frame of root.querySelectorAll('iframe')) {
+          try {
+            const rect = frame.getBoundingClientRect();
+            if (frame.contentDocument) walk(frame.contentDocument, offsetX + rect.left, offsetY + rect.top);
+          } catch { /* cross-origin frame */ }
+        }
       }
-    }
+    };
+    walk(document, 0, 0);
+
+    const usable = nodes.filter(({ el }) => {
+      if (el.disabled || el.getAttribute('aria-disabled') === 'true' || el.hidden) return false;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 4 || rect.height < 4) return false;
+      const style = el.ownerDocument?.defaultView?.getComputedStyle?.(el);
+      if (!style || style.visibility === 'hidden' || style.display === 'none' || Number(style.opacity) === 0) return false;
+      return true;
+    });
+
+    const score = ({ el }) => {
+      const aria = clean(el.getAttribute('aria-label'));
+      const text = clean(el.textContent);
+      const placeholder = clean(el.getAttribute('placeholder'));
+      const value = clean(el.getAttribute('value'));
+      if (aria === needle || text === needle || placeholder === needle || value === needle) return 0;
+      if (aria.includes(needle) || placeholder.includes(needle)) return 1;
+      if (text.includes(needle)) return 2;
+      return 99;
+    };
+
+    return usable
+      .map(item => ({ ...item, score: score(item) }))
+      .filter(item => item.score < 99)
+      .sort((a, b) => a.score - b.score || clean(a.el.textContent || '').length - clean(b.el.textContent || '').length);
   };
-  walk(document);
-  let el = nodes.find(node => clean(node.getAttribute('aria-label') || '') === needle)
-    || nodes.find(node => clean(node.textContent || '').includes(needle))
-    || nodes.find(node => clean(node.getAttribute('placeholder') || '') === needle);
-  if (!el) return null;
-  el.scrollIntoView({ block: 'center', inline: 'center' });
-  const r = el.getBoundingClientRect();
+
+  let ranked = collect();
+  if (!ranked.length) return null;
+  const firstRect = ranked[0].el.getBoundingClientRect();
+  if (firstRect.top < 0 || firstRect.bottom > window.innerHeight || firstRect.left < 0 || firstRect.right > window.innerWidth) {
+    ranked[0].el.scrollIntoView({ block: 'center', inline: 'center' });
+    ranked = collect();
+    if (!ranked.length) return null;
+  }
+
+  const best = ranked[0];
+  const rect = best.el.getBoundingClientRect();
   return {
-    x: Math.round(r.left + r.width / 2),
-    y: Math.round(r.top + r.height / 2),
-    label: clean(el.textContent || el.getAttribute('aria-label') || '').slice(0, 80)
+    x: Math.round(rect.left + rect.width / 2 + best.offsetX),
+    y: Math.round(rect.top + rect.height / 2 + best.offsetY),
+    label: clean(best.el.textContent || best.el.getAttribute('aria-label') || '').slice(0, 80),
+    matches: ranked.length,
+    exactMatches: ranked.filter(item => item.score === 0).length,
+    exact: best.score === 0
   };
 }
 
@@ -394,13 +435,19 @@ async function resolvePoint(params) {
     : [params.text || params.label || params.selector];
   if (!targets.length || !targets[0]) throw new Error('click needs text, label, selector, candidates, or x/y');
 
+  let fallback = null;
   for (const target of targets) {
     const expr = `(${findTargetInPage.toString()})(${JSON.stringify(target)})`;
     const result = await send('Runtime.evaluate', { expression: expr, returnByValue: true });
     const point = result.result?.value;
-    if (point) return point;
+    if (!point) continue;
+    // Prefer an exact, unambiguous element. Never guess between several
+    // similarly labelled buttons in a destructive or state-changing wizard.
+    if (point.exactMatches === 1 && point.matches === 1) return point;
+    if (point.matches === 1 && !fallback) fallback = point;
   }
-  throw new Error(`No visible element matching: ${targets.join(' | ')}`);
+  if (fallback) return fallback;
+  throw new Error(`No unambiguous visible element matching: ${targets.join(' | ')}`);
 }
 
 function waitForInPage(spec) {
@@ -466,9 +513,12 @@ function assertInPage(spec) {
   };
   walk(document);
   const text = parts.join(' ').replace(/\s+/g, ' ');
-  const needles = Array.isArray(spec.texts) ? spec.texts : [spec.text || ''];
-  const found = needles.filter(Boolean).filter(n => text.toLowerCase().includes(String(n).toLowerCase()));
-  return { ok: found.length > 0, found, heading: document.querySelector('h1,h2,[role="heading"]')?.textContent?.trim() || '' };
+  const needles = (Array.isArray(spec.texts) ? spec.texts : [spec.text || '']).filter(Boolean).map(String);
+  const found = needles.filter(n => text.toLowerCase().includes(n.toLowerCase()));
+  const missing = needles.filter(n => !found.includes(n));
+  // Verification is only honest when every expected marker is present. A single
+  // generic word like "Instances" must not be treated as proof of creation.
+  return { ok: needles.length > 0 && missing.length === 0, found, missing, heading: document.querySelector('h1,h2,[role="heading"]')?.textContent?.trim() || '' };
 }
 
 /* ---------- Command dispatcher ---------- */
@@ -502,12 +552,20 @@ async function handleCommand(raw) {
         break;
       }
       case 'type': {
+        let cleared = false;
         if (msg.params?.target) {
           const point = await resolvePoint({ text: msg.params.target });
           await clickAt(point.x, point.y);
+          // Replace, never append: AWS forms often prefill a value.
+          const selectAll = {
+            key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, nativeVirtualKeyCode: 65, modifiers: 2
+          };
+          await send('Input.dispatchKeyEvent', { type: 'keyDown', ...selectAll });
+          await send('Input.dispatchKeyEvent', { type: 'keyUp', ...selectAll });
+          cleared = true;
         }
         await send('Input.insertText', { text: String(msg.params?.text || '') });
-        data = { inserted: true };
+        data = { inserted: true, cleared };
         break;
       }
       case 'scroll':
@@ -536,7 +594,7 @@ async function handleCommand(raw) {
         const expr = `(${assertInPage.toString()})(${JSON.stringify(msg.params || {})})`;
         const result = await send('Runtime.evaluate', { expression: expr, returnByValue: true });
         data = result.result?.value || { ok: false };
-        if (!data.ok) throw new Error(`Assertion failed: none of ${JSON.stringify(msg.params?.texts || msg.params?.text)} found`);
+        if (!data.ok) throw new Error(`Verification failed: missing ${JSON.stringify(data.missing || msg.params?.texts || msg.params?.text)}`);
         break;
       }
       case 'navigate':

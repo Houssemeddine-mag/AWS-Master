@@ -7,11 +7,13 @@ import { Bridge } from './bridge.js';
 import { createPlan } from './planner.js';
 import { interpretPrompt } from './intent.js';
 import { executePlan } from './executor.js';
-import { recordAnswers } from './guidance.js';
+import { recordAnswers, pendingQuestionForModel, userAnswersOnly } from './guidance.js';
 import { ConversationMemory } from './memory.js';
 import { listActions, getAction } from './actions/registry.js';
 import { ensureDocsFresh, enrichPlan, searchDocs, docsStats, recentUpdates } from './docs/index.js';
 import { verifyPlanCost } from './cost/verify.js';
+import { audit, readAudit } from './audit.js';
+import { spendLimitFor, checkSpendCap } from './policy.js';
 import { isModelConfigured, opencodeServiceUrl, modelGatewayAsync, resolveZenApiKey, ensureOpencodeService, opencodeDiagnostics } from './model.js';
 import { consoleTargetForDecision, formatAnswer } from './conversation.js';
 import { listZenModels, isZenModel, ZEN_MODELS_URL, ZEN_CHAT_URL, ZEN_API_BASE, assertZenUrl } from './zen.js';
@@ -31,6 +33,7 @@ import {
 const cfg = loadConfig();
 const bridge = new Bridge({ maxLogLines: cfg.observer.maxLogLines });
 const plans = new Map();
+const runningPlans = new Set();
 const memory = new ConversationMemory();
 const silentLogger = () => {};
 const internalLogger = message => bridge.debug('internal', message);
@@ -44,6 +47,20 @@ function activeProvider() {
 const APPROVAL_WORDS = new Set([
   'yes', 'ok', 'okay', 'approve', 'approved', 'go ahead', 'do it', 'execute', 'confirm'
 ]);
+
+function broadcastCancelled(plan, message) {
+  if (plan.cancelBroadcast) return;
+  plan.cancelBroadcast = true;
+  bridge.broadcastTerminal('cancelled', { planId: plan.id, message });
+}
+
+function stopWorkflow(plan) {
+  plan.cancelled = true;
+  plan.status = 'cancelled';
+  plan.pendingQuestion = null;
+  latestPlanId = null;
+  broadcastCancelled(plan, 'Workflow stopped. No further browser commands were sent.');
+}
 
 const STATIC = {
   '/terminal': { file: 'terminal.html', type: 'text/html; charset=utf-8' },
@@ -370,6 +387,20 @@ const server = http.createServer(async (req, res) => {
     return json(res, outcome.statusCode, outcome.data);
   }
 
+  if (req.method === 'POST' && url.pathname === '/api/cancel') {
+    let body;
+    try { body = await readBody(req); } catch { body = {}; }
+    const outcome = cancelPlan(body || {});
+    return json(res, outcome.statusCode, outcome.data);
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/audit') {
+    return json(res, 200, {
+      ok: true,
+      events: readAudit(Number(url.searchParams.get('n')) || 50)
+    });
+  }
+
   if (req.method === 'GET' && STATIC[url.pathname]) {
     const item = STATIC[url.pathname];
     const file = path.join(import.meta.dirname, item.file);
@@ -429,6 +460,11 @@ bridge.on('terminal-message', (ws, msg) => {
     case 'answer':
       answerPlan(msg.payload || {}).catch(err => bridge.log('error', err.message));
       break;
+    case 'cancel': {
+      const outcome = cancelPlan(msg.payload || {});
+      if (outcome.statusCode >= 400) bridge.log('warn', outcome.data.error || 'Could not stop workflow');
+      break;
+    }
     case 'analyzeAccount':
       refreshState().then(() => sendAccountOverview()).catch(() => sendAccountOverview());
       break;
@@ -470,6 +506,7 @@ async function preparePlan(prompt, decision, state) {
   let plan = createPlan(prompt, decision, state);
   plan = await enrichPlan(cfg, plan, internalLogger);
   plan = await verifyPlanCost(cfg, plan, internalLogger);
+  plan.spendLimitUsd = spendLimitFor(plan, cfg);
   return plan;
 }
 
@@ -508,28 +545,73 @@ function sendAccountOverview() {
 }
 
 async function runPlan(plan) {
-  const result = await executePlan(plan, bridge, cfg);
-  if (result.paused) {
-    memory.agent(`I need your decision: ${result.question.question}`);
-    return { statusCode: 200, data: { ok: true, paused: true, status: plan.status, question: result.question, result } };
+  if (runningPlans.has(plan.id)) {
+    return { statusCode: 409, data: { error: 'This workflow is already running', planId: plan.id } };
   }
-  const message = result.ok
-    ? `Done — ${result.results.length} action(s) completed.`
-    : `Stopped at step ${result.failedStep}: ${result.reason}`;
-  if (result.ok) memory.recordOutcome(`${plan.request}: ${result.results.length} action(s) completed.`);
-  if (result.ok && latestPlanId === plan.id) latestPlanId = null;
-  bridge.broadcastTerminal(result.ok ? 'done' : 'error', { message, result });
-  return { statusCode: result.ok ? 200 : 500, data: { ok: result.ok, status: plan.status, result, message } };
+  if (plan.cancelled) {
+    return { statusCode: 200, data: { ok: false, cancelled: true, status: 'cancelled', reason: 'cancelled by user' } };
+  }
+
+  runningPlans.add(plan.id);
+  try {
+    if (plan.status !== 'waiting_for_user') plan.status = 'executing';
+    audit('execution_started', {
+      planId: plan.id,
+      steps: plan.steps.length,
+      region: plan.region,
+      limitUsd: plan.spendLimitUsd
+    });
+
+    const result = await executePlan(plan, bridge, cfg);
+    if (result.paused) {
+      memory.agent(`I need your decision: ${result.question.question}`);
+      audit('question_asked', { planId: plan.id, param: result.question.param, step: result.question.stepIndex });
+      return { statusCode: 200, data: { ok: true, paused: true, planId: plan.id, status: plan.status, question: result.question, result } };
+    }
+
+    if (result.cancelled) {
+      const message = 'Workflow stopped. No further browser commands were sent.';
+      broadcastCancelled(plan, message);
+      audit('execution_cancelled', { planId: plan.id, step: result.failedStep });
+      return { statusCode: 200, data: { ok: false, cancelled: true, status: 'cancelled', result, message } };
+    }
+
+    const message = result.ok
+      ? `Done — ${result.results.length} action(s) completed.`
+      : `Stopped at step ${result.failedStep}: ${result.reason}`;
+    if (result.ok) memory.recordOutcome(`${plan.request}: ${result.results.length} action(s) completed.`);
+    if (result.ok && latestPlanId === plan.id) latestPlanId = null;
+    bridge.broadcastTerminal(result.ok ? 'done' : 'error', { message, result });
+    audit('execution_finished', {
+      planId: plan.id,
+      ok: result.ok,
+      status: plan.status,
+      completed: result.results.length,
+      failedStep: result.failedStep || null,
+      reason: result.reason || null
+    });
+    return { statusCode: result.ok ? 200 : 500, data: { ok: result.ok, status: plan.status, result, message } };
+  } finally {
+    runningPlans.delete(plan.id);
+  }
 }
 
 async function answerPlan(payload = {}) {
   const id = payload.planId || latestPlanId;
   const plan = plans.get(id);
   if (!plan) return { statusCode: 404, data: { error: 'Unknown plan' } };
+  if (plan.cancelled) {
+    return { statusCode: 409, data: { error: 'This workflow was stopped', cancelled: true } };
+  }
   if (plan.status !== 'waiting_for_user') {
     return { statusCode: 409, data: { error: 'This plan is not waiting for a decision' } };
   }
-  recordAnswers(plan, payload.answers || {});
+  const answers = payload.answers || {};
+  if (!answers || (typeof answers === 'object' && !Object.keys(answers).length)) {
+    return { statusCode: 400, data: { error: 'An answer is required' } };
+  }
+  recordAnswers(plan, answers);
+  audit('question_answered', { planId: plan.id, params: Object.keys(answers) });
   return runPlan(plan);
 }
 
@@ -544,54 +626,95 @@ function sendModelFailure(prompt, err) {
 async function approvePlan(id, body = {}) {
   const plan = plans.get(id);
   if (!plan) return { statusCode: 404, data: { error: 'Unknown plan' } };
+  if (plan.cancelled) {
+    return { statusCode: 409, data: { error: 'This workflow was stopped', cancelled: true } };
+  }
+  if (!['ready', 'approved', 'waiting_for_user'].includes(plan.status)) {
+    return { statusCode: 409, data: { error: `Plan is ${plan.status}; it cannot be approved` } };
+  }
 
   if (body.answers) {
     if (plan.status === 'waiting_for_user') return answerPlan({ planId: id, answers: body.answers });
-    plan.answers = { ...(plan.answers || {}), ...body.answers };
+    const answers = typeof body.answers === 'string'
+      ? { clarification: body.answers.slice(0, 2000) }
+      : body.answers;
+    plan.answers = { ...(plan.answers || {}), ...answers };
     plan.questions = [];
     plan.status = 'ready';
+    audit('clarification_recorded', { planId: plan.id, params: Object.keys(answers) });
     bridge.broadcastTerminal('plan', plan);
     return { statusCode: 200, data: { ok: true, awaiting: 'approval' } };
+  }
+
+  if (plan.status === 'waiting_for_user') {
+    return { statusCode: 409, data: { error: 'Answer the pending question before approving' } };
   }
 
   if (!body.approved) {
     plan.status = 'declined';
     const text = 'Okay, I stopped. No changes were made.';
     bridge.broadcastTerminal('answer', { id: `answer-${Date.now()}`, prompt: 'decline', text });
+    audit('plan_declined', { planId: plan.id });
     return { statusCode: 200, data: { ok: true, awaiting: 'input' } };
   }
 
-  const cap = plan.budgetUsd || cfg.approval.spendCapUsdPerPlan;
-  if (plan.cost.max > cap && !plan.budgetOverride) {
-    plan.questions.push(`Verified cost $${plan.cost.max}/mo exceeds your $${cap} cap. Say “go ahead with ${cap + 5}” or request a cheaper design.`);
-    plan.budgetOverride = true;
-    bridge.broadcastTerminal('questions', plan);
-    return { statusCode: 200, data: { ok: true, awaiting: 'questions' } };
+  plan.spendLimitUsd = spendLimitFor(plan, cfg);
+  const verdict = checkSpendCap(plan, cfg);
+  if (verdict.exceeded) {
+    plan.status = 'blocked';
+    plan.blockReason = verdict.message;
+    const message = `I can’t run this safely: ${verdict.message}`;
+    bridge.broadcastTerminal('error', { planId: plan.id, message });
+    audit('spend_cap_blocked', {
+      planId: plan.id,
+      costMaxUsd: verdict.max,
+      limitUsd: verdict.limit
+    });
+    return { statusCode: 409, data: { ok: false, blocked: true, status: 'blocked', message } };
   }
 
   plan.status = 'approved';
   // Destructive actions stay blocked until this explicit approval point.
   plan.allowDestructive = true;
   plan.execution = { stepIndex: 0 };
+  audit('plan_approved', {
+    planId: plan.id,
+    destructive: plan.steps.some(step => getAction(step.actionId)?.risk === 'destructive'),
+    limitUsd: verdict.limit
+  });
   bridge.log('ok', 'Executing approved AWS changes.');
   return runPlan(plan);
 }
 
+function cancelPlan(payload = {}) {
+  const id = payload.id || payload.planId || latestPlanId;
+  const plan = plans.get(id);
+  if (!plan) return { statusCode: 404, data: { error: 'No workflow to stop' } };
+  if (['executed', 'failed', 'blocked', 'declined', 'cancelled'].includes(plan.status)) {
+    return { statusCode: 409, data: { error: `Workflow is already ${plan.status}` } };
+  }
+
+  const previousStatus = plan.status;
+  stopWorkflow(plan);
+  audit('workflow_cancelled', { planId: plan.id, previousStatus });
+  return { statusCode: 200, data: { ok: true, cancelled: true, status: 'cancelled', planId: plan.id } };
+}
+
 async function handlePrompt(prompt) {
   memory.user(prompt);
+  audit('task_received', { prompt });
   const normalized = String(prompt || '').trim().toLowerCase();
   if (APPROVAL_WORDS.has(normalized)) {
     const pending = plans.get(latestPlanId);
-    if (!pending) {
+    if (!pending || pending.cancelled) {
       return sendAnswer(prompt, 'There is no pending plan to approve. Tell me what you want to change in AWS first.');
     }
     if (pending.status === 'waiting_for_user') {
       const question = pending.pendingQuestion;
-      const value = question?.default || question?.options?.[0];
-      if (value) {
-        return (await answerPlan({ planId: pending.id, answers: { [question.param]: value } })).data;
+      if (question?.kind === 'confirmText') {
+        return sendAnswer(prompt, `That needs an exact confirmation. Type ${question.expected} to continue. No changes were made.`);
       }
-      return sendAnswer(prompt, `Please tell me the ${question?.param || 'missing detail'} so I can continue.`);
+      return sendAnswer(prompt, `Please give a specific answer to this question: ${question?.question || 'What value should I use?'} No changes were made.`);
     }
     const outcome = await approvePlan(pending.id, { approved: true });
     return outcome.data;
@@ -608,7 +731,9 @@ async function handlePrompt(prompt) {
       logger: internalLogger,
       history: memory.view(),
       outcome: memory.outcome,
-      pendingQuestion: paused?.status === 'waiting_for_user' ? paused.pendingQuestion : null
+      pendingQuestion: paused?.status === 'waiting_for_user'
+        ? pendingQuestionForModel(paused.pendingQuestion)
+        : null
     };
   };
 
@@ -631,12 +756,24 @@ async function handlePrompt(prompt) {
     }
   }
 
+  audit('decision', {
+    mode: decision.mode,
+    readOnly: Boolean(decision.readOnly),
+    service: decision.serviceFocus || null,
+    steps: decision.plan?.steps?.length || 0
+  });
+
   if (decision.mode === 'resume') {
     const plan = plans.get(decision.planId || latestPlanId);
-    if (!plan || plan.status !== 'waiting_for_user') {
+    if (!plan || plan.cancelled || plan.status !== 'waiting_for_user') {
       return sendAnswer(prompt, 'There is no paused AWS step to continue right now. Tell me what you would like to change.');
     }
-    recordAnswers(plan, decision.answers);
+    const answers = userAnswersOnly(decision.answers);
+    if (!Object.keys(answers).length) {
+      return sendAnswer(prompt, 'That safety confirmation must be typed in the terminal confirmation box. No changes were made.');
+    }
+    recordAnswers(plan, answers);
+    audit('question_answered', { planId: plan.id, params: Object.keys(answers) });
     if (decision.answer) memory.agent(decision.answer);
     return (await runPlan(plan)).data;
   }
@@ -655,12 +792,33 @@ async function handlePrompt(prompt) {
   latestPlanId = plan.id;
   memory.agent(`Plan ready: ${plan.summary}`);
 
-  const cap = plan.budgetUsd || cfg.approval.spendCapUsdPerPlan;
+  const verdict = checkSpendCap(plan, cfg);
+  plan.spendLimitUsd = verdict.limit;
+  audit('plan_ready', {
+    planId: plan.id,
+    steps: plan.steps.length,
+    costMaxUsd: verdict.max,
+    limitUsd: verdict.limit,
+    region: plan.region
+  });
+
+  if (verdict.exceeded) {
+    plan.status = 'blocked';
+    plan.blockReason = verdict.message;
+    bridge.broadcastTerminal('plan', plan);
+    audit('spend_cap_blocked', {
+      planId: plan.id,
+      costMaxUsd: verdict.max,
+      limitUsd: verdict.limit
+    });
+    return sendAnswer(prompt, `I can’t run this safely: ${verdict.message}`);
+  }
+
   const needsApproval = plan.steps.some(step => {
     const registered = getAction(step.actionId);
     return registered?.risk === 'destructive' || registered?.approvalRequired === true;
   });
-  if (plan.autoExecute && !needsApproval && plan.cost.max <= cap) {
+  if (plan.autoExecute && !needsApproval) {
     bridge.broadcastTerminal('plan', { ...plan, autoExecute: true });
     const outcome = await approvePlan(plan.id, { approved: true });
     return outcome.data;
