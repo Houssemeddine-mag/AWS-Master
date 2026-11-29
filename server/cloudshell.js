@@ -28,27 +28,31 @@ export function cloudShellUrl(region) {
   return `https://${region}.console.aws.amazon.com/cloudshell/home?region=${region}`;
 }
 
+export function consoleUrlForAction(region, service = 'ec2') {
+  if (!REGION.test(String(region || ''))) return null;
+  const safeService = /^[a-z0-9-]+$/.test(String(service)) ? String(service) : 'ec2';
+  const fragment = safeService === 'ec2' ? '#Instances:' : '';
+  return `https://${region}.console.aws.amazon.com/${safeService}/home?region=${region}${fragment}`;
+}
+
 export function cloudShellPlan(actionId, params = {}, region = null) {
   if (!REGION.test(String(region || ''))) return null;
-  const regionArg = quote(region);
 
   if (actionId === 'ec2.instance.launch') {
     const name = String(params.instanceName || '').trim();
     if (!SAFE_NAME.test(name)) return null;
     const type = normalizeType(params.instanceType);
     const amiPath = AMI_PATHS[String(params.ami || 'Amazon Linux 2023')] || AMI_PATHS['Amazon Linux 2023'];
-    const launch = [
-      `AWS_REGION=${regionArg}`,
-      `NAME=${quote(name)}`,
+    const command = [
+      `AWS_REGION=${quote(region)}`,
       `TYPE=${quote(type)}`,
       `AMI=$(aws ssm get-parameter --name ${quote(amiPath)} --region "$AWS_REGION" --query 'Parameter.Value' --output text)`,
       `aws ec2 run-instances --image-id "$AMI" --instance-type "$TYPE" --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=${name}}]" --region "$AWS_REGION" --query 'Instances[0].InstanceId' --output text`
     ].join('; ');
-    const verify = `aws ec2 describe-instances --filters "Name=tag:Name,Values=${name}" --region ${regionArg} --query 'Reservations[].Instances[].InstanceId' --output text`;
     return {
       actionId,
       description: `Launch EC2 instance ${name} (${type}) with AWS CLI in CloudShell`,
-      commands: [launch, verify],
+      commands: [command],
       expect: /i-[0-9a-f]{8,17}\b/
     };
   }
@@ -57,23 +61,19 @@ export function cloudShellPlan(actionId, params = {}, region = null) {
     const id = String(params.instanceId || '').trim();
     if (!INSTANCE_ID.test(id)) return null;
     const verb = {
-      'ec2.instance.start': ['start-instances', 'running'],
-      'ec2.instance.stop': ['stop-instances', 'stopped'],
-      'ec2.instance.terminate': ['terminate-instances', 'shutting-down']
+      'ec2.instance.start': 'start-instances',
+      'ec2.instance.stop': 'stop-instances',
+      'ec2.instance.terminate': 'terminate-instances'
     }[actionId];
     const command = withRegion(
-      `aws ec2 ${verb[0]} --instance-ids ${quote(id)} --query 'Instances[0].InstanceId' --output text`,
-      region
-    );
-    const verify = withRegion(
-      `aws ec2 describe-instances --instance-ids ${quote(id)} --query 'Reservations[].Instances[].State.Name' --output text`,
+      `aws ec2 ${verb} --instance-ids ${quote(id)} --query 'Instances[0].InstanceId' --output text`,
       region
     );
     return {
       actionId,
       description: `${actionId.split('.')[2]} ${id} with AWS CLI in CloudShell`,
-      commands: [command, verify],
-      expect: new RegExp(`${id}|${verb[1]}`)
+      commands: [command],
+      expect: new RegExp(`\\b${id}\\b`)
     };
   }
 

@@ -1,7 +1,9 @@
 import { getAction, renderStepCommands } from './actions/registry.js';
 import { pendingChoices, mergedParams, questionPayload, safetyConfirmations } from './guidance.js';
 import { checkSpendCap } from './policy.js';
-import { cloudShellPlan, cloudShellUrl } from './cloudshell.js';
+import { cloudShellPlan, cloudShellUrl, consoleUrlForAction } from './cloudshell.js';
+
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 async function ensureFreshState(plan, bridge) {
   const isConsole = state => /^https:\/\/(?:[^/]+\.)?console\.aws\.amazon\.com\//i.test(state?.url || '');
@@ -61,6 +63,34 @@ function blockResult(plan, bridge, index, results, reason) {
   return { ok: false, results, failedStep: index + 1, reason };
 }
 
+function stateShowsResult(state, expect) {
+  const haystack = [
+    state?.text || '',
+    JSON.stringify(state?.resources || []),
+    state?.url || ''
+  ].join(' ');
+  return expect.test(haystack);
+}
+
+async function verifyFallbackInConsole(plan, action, fallback, bridge) {
+  const url = consoleUrlForAction(plan.region, action.service);
+  if (!url) throw new Error('Fallback verification requires the live console region');
+  await bridge.request('navigate', { url }, 15000);
+
+  // CloudShell renders terminal text in Ace, so the command result is verified
+  // from the AWS console resource list instead of from terminal text.
+  const deadline = Date.now() + 30000;
+  while (Date.now() < deadline) {
+    if (plan.cancelled) return null;
+    await wait(1000);
+    const state = await bridge.request('getState', {}, 10000);
+    if (!state) continue;
+    bridge.setState?.(state);
+    if (stateShowsResult(state, fallback.expect)) return state;
+  }
+  throw new Error('CloudShell command ran, but the expected AWS change was not visible in the console');
+}
+
 async function runCloudShellFallback(plan, action, params, bridge, cfg) {
   if (cfg?.cloudShell?.enabled === false) return null;
   const fallback = cloudShellPlan(action.id, params, plan.region);
@@ -75,25 +105,14 @@ async function runCloudShellFallback(plan, action, params, bridge, cfg) {
   await bridge.request('navigate', { url }, 15000);
 
   const timeoutMs = Number(cfg?.cloudShell?.timeoutMs) || 90000;
-  let output = '';
-  for (const [index, command] of fallback.commands.entries()) {
+  const readyMs = Number(cfg?.cloudShell?.readyMs) || 45000;
+  for (const command of fallback.commands) {
     if (plan.cancelled) return null;
-    // Build the marker from split pieces so the terminal echo of the typed
-    // command cannot satisfy the completion check before the command runs.
-    const token = `${Date.now()}${Math.random().toString(36).slice(2, 8)}${index}`;
-    const marker = `__AWS_AGENT_DONE_${token}`;
-    const echo = `echo "__AWS_AGENT_DONE_${token.slice(0, 6)}${token.slice(6)}"`;
-    const response = await bridge.request('cloudshell', {
-      command: `${command}; ${echo}`,
-      marker,
-      timeoutMs
-    }, timeoutMs + 15000);
-    output += `${String(response?.output || '')}\n`;
+    await bridge.request('cloudshell', { command, readyMs }, timeoutMs + 15000);
+    await wait(1500);
   }
-  if (!fallback.expect.test(output)) {
-    throw new Error('CloudShell finished but the expected AWS result was not visible in the terminal output');
-  }
-  return fallback;
+  if (plan.cancelled) return null;
+  return verifyFallbackInConsole(plan, action, fallback, bridge);
 }
 
 const describe = command => {

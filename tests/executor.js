@@ -200,6 +200,9 @@ if (!shellCalls.some(call => call.action === 'navigate' && String(call.params.ur
 if (!shellCalls.some(call => call.action === 'cloudshell' && String(call.params.command).includes('aws ec2 run-instances'))) {
   throw new Error('Fallback did not run the validated AWS CLI command');
 }
+if (!shellCalls.some(call => call.action === 'navigate' && String(call.params.url).includes('/ec2/home'))) {
+  throw new Error('Fallback did not return to the EC2 console for verification');
+}
 if (shellResult.results[0].via !== 'cloudshell') throw new Error('Fallback result was not recorded');
 console.log('[executor] UI failure recovered through guarded CloudShell fallback PASS');
 console.log('[executor] ALL PASS');

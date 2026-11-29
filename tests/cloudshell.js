@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { cloudShellUrl, cloudShellPlan } from '../server/cloudshell.js';
+import { cloudShellUrl, cloudShellPlan, consoleUrlForAction } from '../server/cloudshell.js';
 
 if (cloudShellUrl('us-east-1') !== 'https://us-east-1.console.aws.amazon.com/cloudshell/home?region=us-east-1') {
   throw new Error('CloudShell URL did not use the live region');
@@ -32,10 +32,17 @@ if (cloudShellPlan('ec2.instance.start', { instanceId: 'i-bad' }, 'us-east-1')) 
 const start = cloudShellPlan('ec2.instance.start', { instanceId: 'i-0123456789abcdef0' }, 'eu-west-1');
 if (!start || !start.commands[0].includes("'eu-west-1'")) throw new Error('Live region was not passed to AWS CLI');
 
+if (consoleUrlForAction('us-east-1', 'ec2') !== 'https://us-east-1.console.aws.amazon.com/ec2/home?region=us-east-1#Instances:') {
+  throw new Error('Fallback verification URL did not use the live region');
+}
+
 const extension = fs.readFileSync(new URL('../extension/background.js', import.meta.url), 'utf8');
 if (!extension.includes("case 'cloudshell':")) throw new Error('Extension has no CloudShell command handler');
 if (!extension.includes('Input.dispatchKeyEvent') || !extension.includes("key: 'Enter'")) {
   throw new Error('CloudShell handler cannot press Enter to submit a command');
+}
+if (!extension.includes('textarea.ace_text-input')) {
+  throw new Error('CloudShell target detection does not handle the Ace terminal input');
 }
 
 console.log('[cloudshell] URL and commands are pinned to the live region PASS');

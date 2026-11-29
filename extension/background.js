@@ -13,9 +13,11 @@ const isAwsConsoleUrl = url => /^https:\/\/(console\.aws\.amazon\.com|[^/]+\.con
 
 function awsTabRank(tab) {
   const url = tab?.url || '';
-  if (isAwsConsoleUrl(url)) return 0;
-  if (/^https:\/\/signin\.aws\.amazon\.com/i.test(url)) return 2;
-  return 1;
+  if (tab.active && isAwsConsoleUrl(url)) return 0;
+  if (isAwsConsoleUrl(url)) return 1;
+  if (tab.active) return 2;
+  if (/^https:\/\/signin\.aws\.amazon\.com/i.test(url)) return 4;
+  return 3;
 }
 
 /* ---------- WebSocket bridge ---------- */
@@ -526,35 +528,154 @@ function assertInPage(spec) {
 
 function findCloudShellTarget() {
   const selectors = [
+    '#terminal-app textarea.ace_text-input',
+    'textarea.ace_text-input',
+    '.ace_editor textarea.ace_text-input',
     '.xterm-helper-textarea',
-    '[aria-label*="terminal" i] textarea',
+    '[aria-label*="CloudShell terminal input" i]',
+    '[aria-label*="terminal input" i]',
+    '[role="textbox"]',
+    '#terminal-app textarea',
     '.xterm textarea',
-    '.xterm',
-    '[role="textbox"]'
+    '.xterm'
   ];
-  for (const selector of selectors) {
-    for (const el of document.querySelectorAll(selector)) {
-      const rect = el.getBoundingClientRect();
-      const style = el.ownerDocument?.defaultView?.getComputedStyle?.(el);
-      if (rect.width < 4 || rect.height < 4 || style?.visibility === 'hidden' || style?.display === 'none') continue;
-      return { x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2), selector };
+
+  const nodes = [];
+  const seen = new WeakSet();
+  const walk = (root, offsetX, offsetY) => {
+    if (!root || seen.has(root) || !root.querySelectorAll) return;
+    seen.add(root);
+    for (const selector of selectors) {
+      for (const el of root.querySelectorAll(selector)) nodes.push({ el, offsetX, offsetY });
+    }
+    for (const el of root.querySelectorAll('*')) if (el.shadowRoot) walk(el.shadowRoot, offsetX, offsetY);
+    if (root.documentElement) {
+      for (const frame of root.querySelectorAll('iframe')) {
+        try {
+          const rect = frame.getBoundingClientRect();
+          if (frame.contentDocument) walk(frame.contentDocument, offsetX + rect.left, offsetY + rect.top);
+        } catch { /* cross-origin frame */ }
+      }
+    }
+  };
+  walk(document, 0, 0);
+
+  const usableStyle = (el, allowHiddenInput) => {
+    const style = el.ownerDocument?.defaultView?.getComputedStyle?.(el);
+    if (!style || style.visibility === 'hidden' || style.display === 'none') return false;
+    return allowHiddenInput || Number(style.opacity) !== 0;
+  };
+
+  const score = el => {
+    const label = [el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('title'), el.id, String(el.className || '')]
+      .join(' ').toLowerCase();
+    if (el.matches('textarea.ace_text-input')) return 0;
+    if (/cloudshell terminal input|terminal input/.test(label)) return 1;
+    if (el.matches('.xterm-helper-textarea, .xterm textarea')) return 2;
+    if (el.matches('[role="textbox"], textarea, input')) return 3;
+    if (el.matches('#terminal-app, .ace_editor, .xterm')) return 4;
+    return 99;
+  };
+
+  const ranked = nodes
+    .map(item => ({ ...item, score: score(item.el) }))
+    .filter(item => item.score < 99 && !item.el.disabled && item.el.getAttribute('aria-disabled') !== 'true')
+    .sort((a, b) => a.score - b.score);
+
+  for (const item of ranked) {
+    const el = item.el;
+    const hiddenInput = el.matches('textarea, input, [role="textbox"]');
+    if (!usableStyle(el, hiddenInput)) continue;
+
+    try { el.focus({ preventScroll: true }); } catch { try { el.focus(); } catch { /* ignore */ } }
+
+    const rect = el.getBoundingClientRect();
+    if (rect.width >= 2 && rect.height >= 1) {
+      return {
+        x: Math.round(rect.left + rect.width / 2 + item.offsetX),
+        y: Math.round(rect.top + rect.height / 2 + item.offsetY),
+        selector: el.id ? `#${el.id}` : String(el.className || el.tagName).split(' ')[0],
+        label: el.getAttribute('aria-label') || el.getAttribute('placeholder') || '',
+        focused: document.activeElement === el
+      };
+    }
+
+    // Ace and xterm keep the real keyboard target almost invisible. Click the
+    // visible terminal surface instead, after focusing the hidden input.
+    let host = el.parentElement;
+    for (let depth = 0; host && depth < 8 && host !== document.body; depth++, host = host.parentElement) {
+      const hostRect = host.getBoundingClientRect();
+      if (hostRect.width > 80 && hostRect.height > 80 && usableStyle(host, false)) {
+        return {
+          x: Math.round(hostRect.left + hostRect.width / 2 + item.offsetX),
+          y: Math.round(hostRect.top + hostRect.height / 2 + item.offsetY),
+          selector: host.id ? `#${host.id}` : String(host.className || host.tagName).split(' ')[0],
+          label: el.getAttribute('aria-label') || el.getAttribute('placeholder') || '',
+          focused: document.activeElement === el
+        };
+      }
     }
   }
   return null;
 }
 
-function waitForCloudShellMarker(marker, timeoutMs) {
-  return new Promise(resolve => {
-    const started = Date.now();
-    const limit = Number(timeoutMs) || 60000;
-    const check = () => {
-      const text = document.body ? document.body.innerText : '';
-      if (text.includes(marker)) return resolve({ ok: true, text: text.slice(-8000) });
-      if (Date.now() - started > limit) return resolve({ ok: false, text: text.slice(-8000) });
-      setTimeout(check, 300);
+function cloudShellDiagnose() {
+  const selector = [
+    'textarea', 'input', '[role="textbox"]', '[contenteditable="true"]',
+    '.xterm', '[class*="xterm" i]', '[id*="terminal" i]',
+    '[aria-label*="terminal" i]', '[aria-label*="shell" i]',
+    '[placeholder*="terminal" i]', '[title*="terminal" i]'
+  ].join(',');
+  const candidates = [];
+  const frames = [];
+  const seen = new WeakSet();
+
+  const describe = (el, scope) => {
+    const rect = el.getBoundingClientRect();
+    const style = el.ownerDocument?.defaultView?.getComputedStyle?.(el);
+    return {
+      scope,
+      tag: el.tagName.toLowerCase(),
+      id: el.id || '',
+      className: String(el.className || '').slice(0, 120),
+      role: el.getAttribute('role') || '',
+      ariaLabel: el.getAttribute('aria-label') || '',
+      placeholder: el.getAttribute('placeholder') || '',
+      title: el.getAttribute('title') || '',
+      tabIndex: el.tabIndex,
+      disabled: Boolean(el.disabled),
+      rect: { x: Math.round(rect.left), y: Math.round(rect.top), width: Math.round(rect.width), height: Math.round(rect.height) },
+      visible: rect.width > 0 && rect.height > 0 && style?.visibility !== 'hidden' && style?.display !== 'none',
+      html: (el.outerHTML || '').slice(0, 240)
     };
-    check();
-  });
+  };
+
+  const walk = (root, scope, offsetX, offsetY) => {
+    if (!root || seen.has(root)) return;
+    seen.add(root);
+    if (root.querySelectorAll) {
+      for (const el of root.querySelectorAll(selector)) candidates.push(describe(el, scope));
+    }
+    if (root.documentElement) {
+      for (const frame of root.querySelectorAll('iframe')) {
+        const rect = frame.getBoundingClientRect();
+        frames.push({ scope, src: frame.src || '', rect: { x: Math.round(rect.left), y: Math.round(rect.top), width: Math.round(rect.width), height: Math.round(rect.height) } });
+        try { if (frame.contentDocument) walk(frame.contentDocument, `${scope}>iframe`, offsetX + rect.left, offsetY + rect.top); } catch { /* cross-origin */ }
+      }
+    }
+  };
+
+  walk(document, 'document', 0, 0);
+  const text = document.body ? document.body.innerText : '';
+  return {
+    url: location.href,
+    title: document.title,
+    text: text.slice(-4000),
+    terminalTextIndex: text.toLowerCase().indexOf('terminal input'),
+    windowKeys: Object.keys(window).filter(key => /term|shell/i.test(key)).slice(0, 40),
+    frames,
+    candidates: candidates.slice(0, 120)
+  };
 }
 
 /* ---------- Command dispatcher ---------- */
@@ -637,25 +758,42 @@ async function handleCommand(raw) {
         if (!isAwsUrl(msg.params?.url)) throw new Error('Navigation outside AWS domains blocked');
         data = await send('Page.navigate', { url: msg.params.url });
         break;
+      case 'cloudshellTarget': {
+        const expr = `(${findCloudShellTarget.toString()})()`;
+        const result = await send('Runtime.evaluate', { expression: expr, returnByValue: true });
+        if (result.exceptionDetails) throw new Error(result.exceptionDetails.text || 'CloudShell target check failed');
+        data = result.result?.value || null;
+        if (!data) throw new Error('CloudShell terminal input was not found');
+        break;
+      }
+      case 'cloudshellDiagnose': {
+        const expr = `(${cloudShellDiagnose.toString()})()`;
+        const result = await send('Runtime.evaluate', { expression: expr, returnByValue: true });
+        if (result.exceptionDetails) throw new Error(result.exceptionDetails.text || 'CloudShell diagnosis failed');
+        data = result.result?.value || null;
+        break;
+      }
       case 'cloudshell': {
         const command = String(msg.params?.command || '');
-        const marker = String(msg.params?.marker || '');
         if (!command) throw new Error('CloudShell command is required');
-        if (!/^__AWS_AGENT_DONE_[A-Za-z0-9_]+$/.test(marker)) throw new Error('Invalid CloudShell marker');
         const targetExpr = `(${findCloudShellTarget.toString()})()`;
-        const targetResult = await send('Runtime.evaluate', { expression: targetExpr, returnByValue: true });
-        const target = targetResult.result?.value;
-        if (!target) throw new Error('CloudShell terminal is not visible');
+        const readyMs = Math.max(1000, Number(msg.params?.readyMs) || 45000);
+        const deadline = Date.now() + readyMs;
+        let target = null;
+        while (!target && Date.now() < deadline) {
+          const targetResult = await send('Runtime.evaluate', { expression: targetExpr, returnByValue: true });
+          target = targetResult.result?.value || null;
+          if (!target) await new Promise(resolve => setTimeout(resolve, 400));
+        }
+        if (!target) throw new Error('CloudShell terminal input did not become ready');
         await clickAt(target.x, target.y);
+        // Re-focus after the click; the hidden Ace textarea is the real target.
+        await send('Runtime.evaluate', { expression: targetExpr, returnByValue: true });
         await send('Input.insertText', { text: command });
         const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
         await send('Input.dispatchKeyEvent', { type: 'keyDown', ...enter });
         await send('Input.dispatchKeyEvent', { type: 'keyUp', ...enter });
-        const waitExpr = `(${waitForCloudShellMarker.toString()})(${JSON.stringify(marker)}, ${Number(msg.params?.timeoutMs) || 60000})`;
-        const waited = await send('Runtime.evaluate', { expression: waitExpr, returnByValue: true, awaitPromise: true });
-        const result = waited.result?.value || {};
-        if (!result.ok) throw new Error('CloudShell command did not finish in time');
-        data = { ok: true, output: String(result.text || '') };
+        data = { ok: true, submitted: true, target };
         break;
       }
       default:

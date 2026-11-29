@@ -17,7 +17,8 @@ const defaults = {
   },
   cloudShell: {
     enabled: true,
-    timeoutMs: 90000
+    timeoutMs: 90000,
+    readyMs: 45000
   },
   model: {
     provider: 'opencode-zen',

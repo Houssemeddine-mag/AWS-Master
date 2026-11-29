@@ -134,6 +134,24 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  if (req.method === 'GET' && url.pathname === '/api/browser/cloudshell-target') {
+    try {
+      const result = await bridge.request('cloudshellTarget', {}, 15000);
+      return json(res, 200, result || {});
+    } catch (err) {
+      return json(res, 503, { ok: false, error: err.message });
+    }
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/browser/diagnose-cloudshell') {
+    try {
+      const result = await bridge.request('cloudshellDiagnose', {}, 15000);
+      return json(res, 200, result || {});
+    } catch (err) {
+      return json(res, 503, { ok: false, error: err.message });
+    }
+  }
+
   if (req.method === 'GET' && url.pathname === '/api/logs') {
     return json(res, 200, bridge.recentLogs(Number(url.searchParams.get('n')) || 100));
   }

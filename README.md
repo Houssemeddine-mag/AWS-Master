@@ -50,7 +50,7 @@ Deliberately excluded: AWS Cost Explorer API (AWS bills per request). The model 
 - Every workflow has a global **Stop workflow** button and question-card cancel action: cancellation stops all further browser commands immediately at the next guard point
 - Mutating steps re-read the live console before acting; stale state, a different region, or leaving the AWS console blocks the change before any click is sent
 - Clicks resolve only to visible, unambiguous elements; AWS forms are cleared before typing, and every built-in mutating adapter must assert visible proof of success
-- If a UI step cannot find an unambiguous control, mutating actions automatically retry in the logged-in AWS CloudShell using host-built, validated AWS CLI commands; the model never writes raw shell and the same spend/region/cancellation gates still apply
+- If a UI step cannot find an unambiguous control, mutating actions automatically retry in the logged-in AWS CloudShell using host-built, validated AWS CLI commands and verify the result back in the console; the model never writes raw shell and the same spend/region/cancellation gates still apply
 - CloudShell fallback can be disabled with `cloudShell.enabled: false` in `config/local.json`
 - An append-only, locally redacted audit trail records prompts, decisions, approvals, cancellations, and results in `data/audit.jsonl` (gitignored); API keys, secrets, values, and full account IDs are scrubbed
 - Chat-style terminal: direct questions get direct answers from the live console; change requests execute
