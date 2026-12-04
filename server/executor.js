@@ -64,12 +64,14 @@ function blockResult(plan, bridge, index, results, reason) {
 }
 
 function stateShowsResult(state, expect) {
+  if (!expect) return true;
   const haystack = [
     state?.text || '',
     JSON.stringify(state?.resources || []),
     state?.url || ''
   ].join(' ');
-  return expect.test(haystack);
+  if (expect instanceof RegExp) return expect.test(haystack);
+  return haystack.toLowerCase().includes(String(expect).toLowerCase());
 }
 
 async function verifyFallbackInConsole(plan, action, fallback, bridge) {
@@ -91,12 +93,14 @@ async function verifyFallbackInConsole(plan, action, fallback, bridge) {
   throw new Error('CloudShell command ran, but the expected AWS change was not visible in the console');
 }
 
-async function runCloudShellFallback(plan, action, params, bridge, cfg) {
+async function runCloudShellStep(plan, action, params, bridge, cfg, preferred = false) {
   if (cfg?.cloudShell?.enabled === false) return null;
   const fallback = cloudShellPlan(action.id, params, plan.region);
   if (!fallback) return null;
 
-  bridge.log('info', `UI step could not be completed; trying guarded CloudShell fallback: ${fallback.description}`);
+  bridge.log('info', preferred
+    ? `Running in CloudShell: ${fallback.description}`
+    : `UI step could not be completed; trying guarded CloudShell fallback: ${fallback.description}`);
   const guard = await ensureFreshState(plan, bridge);
   if (!guard.ok) throw new Error(guard.reason);
 
@@ -104,15 +108,33 @@ async function runCloudShellFallback(plan, action, params, bridge, cfg) {
   if (!url) throw new Error('CloudShell fallback requires the live console region');
   await bridge.request('navigate', { url }, 15000);
 
-  const timeoutMs = Number(cfg?.cloudShell?.timeoutMs) || 90000;
   const readyMs = Number(cfg?.cloudShell?.readyMs) || 45000;
-  for (const command of fallback.commands) {
+  const outputWaitMs = Number(cfg?.cloudShell?.outputWaitMs) || 60000;
+  const timeoutMs = readyMs + outputWaitMs + 15000;
+  let output = '';
+
+  for (const [index, command] of fallback.commands.entries()) {
     if (plan.cancelled) return null;
-    await bridge.request('cloudshell', { command, readyMs }, timeoutMs + 15000);
+    const token = `${Date.now()}${Math.random().toString(36).slice(2, 8)}${index}`;
+    const marker = `__AWS_AGENT_DONE_${token}`;
+    // Split the echo text so the typed command line cannot satisfy the marker.
+    const echo = `echo "__AWS_AGENT_DONE_${token.slice(0, 6)}${token.slice(6)}"`;
+    const response = await bridge.request('cloudshell', {
+      command: `${command}; ${echo}`,
+      marker,
+      readyMs,
+      waitMs: outputWaitMs
+    }, timeoutMs);
+    output += `${String(response?.output || '')}\n`;
+    if (marker && !String(response?.markerFound)) {
+      bridge.log('info', 'CloudShell output could not be read from the terminal buffer; verifying in the console.');
+    }
     await wait(1500);
   }
   if (plan.cancelled) return null;
-  return verifyFallbackInConsole(plan, action, fallback, bridge);
+
+  const state = fallback.readOnly ? null : await verifyFallbackInConsole(plan, action, fallback, bridge);
+  return { fallback, output: output.slice(-20000), state };
 }
 
 const describe = command => {
@@ -201,11 +223,30 @@ export async function executePlan(plan, bridge, cfg = {}) {
         `Blocked: exact confirmation required — ${badConfirmation.question} No AWS changes were attempted.`);
     }
 
+    if (action.id.startsWith('aws.cli.') && cfg?.cloudShell?.enabled === false) {
+      return blockResult(plan, bridge, index, results,
+        'Blocked: AWS CLI actions require CloudShell, which is disabled in config.');
+    }
+
     plan.pendingQuestion = null;
     bridge.log('info', `Step ${index + 1}/${steps.length}: ${action.label} [${action.service}]`);
 
     try {
       const params = mergedParams(step, plan);
+
+      if (action.id.startsWith('aws.cli.')) {
+        const shell = await runCloudShellStep(plan, action, params, bridge, cfg, true);
+        if (!shell) return cancelResult(plan, bridge, index, results);
+        step.output = shell.output;
+        step.status = 'done';
+        const entry = { step: index + 1, action: action.id, status: 'done', via: 'cloudshell' };
+        if (shell.output) entry.output = shell.output.slice(-4000);
+        results.push(entry);
+        execution.stepIndex = index + 1;
+        bridge.log('ok', shell.fallback.readOnly ? `Completed read-only query: ${action.label}` : `Verified via CloudShell: ${action.label}`);
+        continue;
+      }
+
       const commands = renderStepCommands(action, step, params);
       for (const command of commands) {
         if (plan.cancelled) return cancelResult(plan, bridge, index, results);
@@ -231,7 +272,7 @@ export async function executePlan(plan, bridge, cfg = {}) {
 
       if (action.risk !== 'read' && cfg?.cloudShell?.enabled !== false) {
         try {
-          const fallback = await runCloudShellFallback(plan, action, mergedParams(step, plan), bridge, cfg);
+          const fallback = await runCloudShellStep(plan, action, mergedParams(step, plan), bridge, cfg);
           if (fallback) {
             const state = await bridge.request('getState', {}, 10000);
             if (state) bridge.setState(state);

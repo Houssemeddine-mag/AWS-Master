@@ -71,8 +71,44 @@ function resourceValue(step, action, plan) {
   return null;
 }
 
+function cliArgs(step, plan) {
+  const raw = step?.params?.args ?? plan?.answers?.args;
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw;
+  if (typeof raw === 'string') {
+    try { const parsed = JSON.parse(raw); return parsed && typeof parsed === 'object' ? parsed : {}; } catch { return {}; }
+  }
+  return {};
+}
+
 export function safetyConfirmations(step, action, plan) {
   const out = [];
+  const genericCli = String(action?.id || '').startsWith('aws.cli.');
+  const cliService = String(step?.params?.service ?? plan?.answers?.service ?? '').toLowerCase();
+  const cliOperation = String(step?.params?.operation ?? plan?.answers?.operation ?? '').toLowerCase();
+
+  if (genericCli && cliService === 'iam' && /^create-(?:access-key|login-profile|service-specific-credential|virtual-mfa-device)$/.test(cliOperation)) {
+    out.push({
+      param: '__confirmAccessKey',
+      question: 'This creates a long-lived AWS credential. Type CREATE ACCESS KEY to confirm.',
+      kind: 'confirmText',
+      expected: 'CREATE ACCESS KEY',
+      required: true
+    });
+  }
+  if (genericCli && cliService === 'iam' && /^(?:create-policy|put-role-policy|put-user-policy|attach-role-policy|attach-user-policy)$/.test(cliOperation)) {
+    const args = cliArgs(step, plan);
+    const text = JSON.stringify(args);
+    if (!Object.keys(args).length || /"\*"|AdministratorAccess/i.test(text)) {
+      out.push({
+        param: '__confirmBroadPolicy',
+        question: 'This IAM operation may grant broad permissions. Type I UNDERSTAND to accept it.',
+        kind: 'confirmText',
+        expected: 'I UNDERSTAND',
+        required: true
+      });
+    }
+  }
+
   if (action?.risk === 'destructive') {
     const target = resourceValue(step, action, plan);
     out.push({

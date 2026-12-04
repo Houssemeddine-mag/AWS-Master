@@ -56,6 +56,7 @@ for (const meta of listActions()) {
   for (const param of full.requiredParams) probes[param] = `probe-${param}`;
   const probeRendered = JSON.stringify(renderCommands(full, probes));
   for (const param of full.requiredParams) {
+    if (full.dynamic && meta.id.startsWith('aws.cli.')) continue;
     if (!probeRendered.includes(probes[param])) {
       throw new Error(`Action ${meta.id} requires ${param} but never uses it`);
     }
@@ -71,6 +72,15 @@ if (!listActions().every(meta => Array.isArray(meta.choices))) {
 }
 if (!getAction('browser.sequence')?.dynamic) {
   throw new Error('Generic guided console adapter is missing');
+}
+for (const [id, risk] of Object.entries({
+  'aws.cli.read': 'read',
+  'aws.cli.create': 'create',
+  'aws.cli.config': 'config',
+  'aws.cli.destructive': 'destructive'
+})) {
+  const cli = getAction(id);
+  if (!cli || !cli.dynamic || cli.risk !== risk) throw new Error(`Generic AWS CLI action ${id} is missing or misclassified`);
 }
 if (!getAction('ec2.instance.launch').choices.some(choice => choice.param === 'instanceType')) {
   throw new Error('EC2 launch does not expose its wizard decisions');

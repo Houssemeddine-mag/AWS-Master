@@ -51,7 +51,9 @@ Deliberately excluded: AWS Cost Explorer API (AWS bills per request). The model 
 - Mutating steps re-read the live console before acting; stale state, a different region, or leaving the AWS console blocks the change before any click is sent
 - Clicks resolve only to visible, unambiguous elements; AWS forms are cleared before typing, and every built-in mutating adapter must assert visible proof of success
 - If a UI step cannot find an unambiguous control, mutating actions automatically retry in the logged-in AWS CloudShell using host-built, validated AWS CLI commands and verify the result back in the console; the model never writes raw shell and the same spend/region/cancellation gates still apply
-- CloudShell fallback can be disabled with `cloudShell.enabled: false` in `config/local.json`
+- The agent can run any AWS CLI service/operation through four generic actions (`aws.cli.read`, `aws.cli.create`, `aws.cli.config`, `aws.cli.destructive`): the model supplies structured service/operation/args, the host quotes and validates them, pins the live region, classifies risk, and blocks region/profile/credential shell flags
+- Read-only questions that need exact AWS data use one CloudShell CLI query and answer from the returned output; no extra wizard clicks or guessed values
+- CloudShell can be disabled with `cloudShell.enabled: false` in `config/local.json`
 - An append-only, locally redacted audit trail records prompts, decisions, approvals, cancellations, and results in `data/audit.jsonl` (gitignored); API keys, secrets, values, and full account IDs are scrubbed
 - Chat-style terminal: direct questions get direct answers from the live console; change requests execute
 - AWS console reader traverses shadow DOM and same-origin iframes, so it can see real resource tables, statuses, region, and account ID

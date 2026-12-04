@@ -44,6 +44,9 @@ if (!extension.includes('Input.dispatchKeyEvent') || !extension.includes("key: '
 if (!extension.includes('textarea.ace_text-input')) {
   throw new Error('CloudShell target detection does not handle the Ace terminal input');
 }
+if (!extension.includes('function readCloudShellOutput')) {
+  throw new Error('CloudShell output cannot be read back for exact answers');
+}
 
 console.log('[cloudshell] URL and commands are pinned to the live region PASS');
 console.log('[cloudshell] EC2 fallback uses validated AWS CLI only PASS');

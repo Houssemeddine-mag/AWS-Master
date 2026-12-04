@@ -134,6 +134,15 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  if (req.method === 'GET' && url.pathname === '/api/browser/cloudshell-output') {
+    try {
+      const result = await bridge.request('cloudshellOutput', {}, 15000);
+      return json(res, 200, result || {});
+    } catch (err) {
+      return json(res, 503, { ok: false, error: err.message });
+    }
+  }
+
   if (req.method === 'GET' && url.pathname === '/api/browser/cloudshell-target') {
     try {
       const result = await bridge.request('cloudshellTarget', {}, 15000);
@@ -780,6 +789,33 @@ async function handlePrompt(prompt) {
     service: decision.serviceFocus || null,
     steps: decision.plan?.steps?.length || 0
   });
+
+  if (decision.mode === 'query') {
+    const plan = await preparePlan(prompt, decision, bridge.state);
+    plan.mode = 'query';
+    plan.readOnly = true;
+    plan.autoExecute = true;
+    plan.status = 'executing';
+    plans.set(plan.id, plan);
+    const result = await executePlan(plan, bridge, cfg);
+    if (!result.ok || !plan.steps.some(step => step.output)) {
+      const reason = result.reason || 'AWS CLI query returned no readable output';
+      audit('query_failed', { planId: plan.id, reason });
+      return sendAnswer(prompt, `${reason} I did not change anything.`);
+    }
+    const cliOutput = plan.steps.map(step => step.output || '').join('\n').slice(-8000);
+    memory.recordOutcome(`AWS CLI query: ${cliOutput.slice(-600)}`);
+    audit('query_executed', { planId: plan.id, service: decision.serviceFocus || null });
+    try {
+      const answered = await interpretPrompt({
+        ...context(), cliOutput, modeHint: 'answer'
+      });
+      const text = formatAnswer(answered, bridge.state, { connected: Boolean(bridge.extension) });
+      return sendAnswer(prompt, text);
+    } catch (err) {
+      return sendAnswer(prompt, `CloudShell returned: ${cliOutput.slice(-1200)}`);
+    }
+  }
 
   if (decision.mode === 'resume') {
     const plan = plans.get(decision.planId || latestPlanId);

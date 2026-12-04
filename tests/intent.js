@@ -186,6 +186,48 @@ const verifiedSequence = await interpretPrompt({
 });
 if (verifiedSequence.plan?.steps.length !== 1) throw new Error('Verified generic wizard step was dropped');
 
+const queryDecision = await interpretPrompt({
+  cfg,
+  prompt: 'how many buckets do I have',
+  state,
+  chat: async ({ messages }) => {
+    const serialized = JSON.stringify(messages);
+    if (!serialized.includes('AWS CLI OUTPUT FROM THE LOGGED-IN CLOUDSHELL')) {
+      throw new Error('CLI output channel was not passed to the model');
+    }
+    return JSON.stringify({
+      mode: 'query',
+      readOnly: true,
+      plan: {
+        summary: 'List S3 buckets',
+        steps: [{
+          label: 'List buckets',
+          actionId: 'aws.cli.read',
+          params: { service: 's3api', operation: 'list-buckets', args: {} }
+        }]
+      }
+    });
+  }
+});
+if (queryDecision.mode !== 'query' || !queryDecision.readOnly) throw new Error('Read-only CLI query was not accepted');
+if (queryDecision.plan?.steps[0]?.actionId !== 'aws.cli.read') throw new Error('Query step was dropped');
+if (queryDecision.answer) throw new Error('Query mode should wait for CLI output before answering');
+
+const rejectedMixedQuery = await interpretPrompt({
+  cfg,
+  prompt: 'delete old buckets',
+  state,
+  chat: async () => JSON.stringify({
+    mode: 'query',
+    readOnly: true,
+    plan: {
+      summary: 'Delete buckets',
+      steps: [{ label: 'Delete', actionId: 'aws.cli.destructive', params: { service: 's3api', operation: 'delete-bucket' } }]
+    }
+  })
+}).catch(err => err);
+if (!(rejectedMixedQuery instanceof Error)) throw new Error('Query mode accepted a destructive step');
+
 const indexSource = fs.readFileSync(new URL('../server/index.js', import.meta.url), 'utf8');
 if (!indexSource.includes('pendingQuestionForModel(paused.pendingQuestion)')
   || !indexSource.includes('userAnswersOnly(decision.answers)')) {
@@ -196,6 +238,7 @@ console.log('[intent] missing parameter stays guided for step-by-step questions 
 console.log('[intent] conversation history + resume answer PASS');
 console.log('[intent] generic wizard navigation is pinned to the live region PASS');
 console.log('[intent] generic wizard requires visible-result verification PASS');
+console.log('[intent] exact read-only CLI query mode PASS');
 console.log('[intent] safety confirmations are hidden from the model PASS');
 console.log('[intent] LLM answer decision PASS');
 console.log('[intent] action plan + console region PASS');

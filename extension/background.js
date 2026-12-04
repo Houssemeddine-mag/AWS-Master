@@ -526,6 +526,34 @@ function assertInPage(spec) {
   return { ok: needles.length > 0 && missing.length === 0, found, missing, heading: document.querySelector('h1,h2,[role="heading"]')?.textContent?.trim() || '' };
 }
 
+function readCloudShellOutput() {
+  const parts = [];
+  const seen = new WeakSet();
+  const walk = root => {
+    if (!root || seen.has(root) || !root.querySelectorAll) return;
+    seen.add(root);
+    const selector = '.ace_editor, .xterm-rows, [role="log"], [aria-live], [class*="terminal-output"]';
+    for (const el of root.querySelectorAll(selector)) parts.push(el.textContent || '');
+    for (const el of root.querySelectorAll('*')) if (el.shadowRoot) walk(el.shadowRoot);
+    if (root.documentElement) {
+      for (const frame of root.querySelectorAll('iframe')) {
+        try { if (frame.contentDocument) walk(frame.contentDocument); } catch { /* cross-origin */ }
+      }
+    }
+  };
+  walk(document);
+
+  for (const el of document.querySelectorAll('.ace_editor')) {
+    const editor = el.env?.editor || null;
+    if (editor && typeof editor.getValue === 'function') {
+      try { parts.push(String(editor.getValue() || '')); } catch { /* ignore */ }
+    }
+    parts.push(Array.from(el.querySelectorAll('.ace_line')).map(node => node.textContent || '').join('\n'));
+  }
+  parts.push(document.body ? document.body.innerText : '');
+  return { ok: true, text: parts.join('\n').slice(-20000) };
+}
+
 function findCloudShellTarget() {
   const selectors = [
     '#terminal-app textarea.ace_text-input',
@@ -666,10 +694,25 @@ function cloudShellDiagnose() {
   };
 
   walk(document, 'document', 0, 0);
+
+  const ace = Array.from(document.querySelectorAll('.ace_editor')).map(el => {
+    let editor = el.env?.editor || null;
+    if (!editor && typeof window.ace?.edit === 'function') {
+      try { editor = window.ace.edit(el); } catch { /* ignore */ }
+    }
+    return {
+      hasEditor: Boolean(editor),
+      valueTail: editor ? String(editor.getValue?.() || '').slice(-4000) : '',
+      lineCount: editor ? Number(editor.session?.getLength?.() || 0) : 0,
+      domLines: Array.from(el.querySelectorAll('.ace_line')).map(node => node.textContent || '').join('\n').slice(-4000)
+    };
+  });
+
   const text = document.body ? document.body.innerText : '';
   return {
     url: location.href,
     title: document.title,
+    ace,
     text: text.slice(-4000),
     terminalTextIndex: text.toLowerCase().indexOf('terminal input'),
     windowKeys: Object.keys(window).filter(key => /term|shell/i.test(key)).slice(0, 40),
@@ -758,6 +801,13 @@ async function handleCommand(raw) {
         if (!isAwsUrl(msg.params?.url)) throw new Error('Navigation outside AWS domains blocked');
         data = await send('Page.navigate', { url: msg.params.url });
         break;
+      case 'cloudshellOutput': {
+        const expr = `(${readCloudShellOutput.toString()})()`;
+        const result = await send('Runtime.evaluate', { expression: expr, returnByValue: true });
+        if (result.exceptionDetails) throw new Error(result.exceptionDetails.text || 'CloudShell output read failed');
+        data = result.result?.value || { ok: false };
+        break;
+      }
       case 'cloudshellTarget': {
         const expr = `(${findCloudShellTarget.toString()})()`;
         const result = await send('Runtime.evaluate', { expression: expr, returnByValue: true });
@@ -775,8 +825,11 @@ async function handleCommand(raw) {
       }
       case 'cloudshell': {
         const command = String(msg.params?.command || '');
+        const marker = String(msg.params?.marker || '');
         if (!command) throw new Error('CloudShell command is required');
+        if (marker && !/^__AWS_AGENT_DONE_[A-Za-z0-9_]+$/.test(marker)) throw new Error('Invalid CloudShell marker');
         const targetExpr = `(${findCloudShellTarget.toString()})()`;
+        const outputExpr = `(${readCloudShellOutput.toString()})()`;
         const readyMs = Math.max(1000, Number(msg.params?.readyMs) || 45000);
         const deadline = Date.now() + readyMs;
         let target = null;
@@ -793,7 +846,23 @@ async function handleCommand(raw) {
         const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
         await send('Input.dispatchKeyEvent', { type: 'keyDown', ...enter });
         await send('Input.dispatchKeyEvent', { type: 'keyUp', ...enter });
-        data = { ok: true, submitted: true, target };
+
+        const waitMs = Math.max(1000, Number(msg.params?.waitMs) || 60000);
+        const waitDeadline = Date.now() + waitMs;
+        let output = '';
+        while (Date.now() < waitDeadline) {
+          const outputResult = await send('Runtime.evaluate', { expression: outputExpr, returnByValue: true });
+          output = String(outputResult.result?.value?.text || '');
+          if (marker && output.includes(marker)) break;
+          await new Promise(resolve => setTimeout(resolve, 300));
+        }
+        data = {
+          ok: true,
+          submitted: true,
+          output,
+          markerFound: marker ? output.includes(marker) : true,
+          target
+        };
         break;
       }
       default:

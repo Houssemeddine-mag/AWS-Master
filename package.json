@@ -8,7 +8,7 @@
     "start": "node server/index.js",
     "dev": "node --watch server/index.js",
     "terminal": "node server/open-terminal.js",
-    "test": "node tests/actions.js && node tests/account.js && node tests/agent.js && node tests/audit.js && node tests/conversation.js && node tests/cost.js && node tests/docs.js && node tests/cloudshell.js && node tests/executor.js && node tests/intent.js && node tests/policy.js && node tests/probe-readstate.js && node tests/terminal.js && node tests/opencode-safe-agent.js && node tests/model-zen.js && node tests/model-openrouter.js"
+    "test": "node tests/actions.js && node tests/awscli.js && node tests/account.js && node tests/agent.js && node tests/audit.js && node tests/conversation.js && node tests/cost.js && node tests/docs.js && node tests/cloudshell.js && node tests/executor.js && node tests/intent.js && node tests/policy.js && node tests/probe-readstate.js && node tests/terminal.js && node tests/opencode-safe-agent.js && node tests/model-zen.js && node tests/model-openrouter.js"
   },
   "dependencies": {
     "ws": "^8.18.0"

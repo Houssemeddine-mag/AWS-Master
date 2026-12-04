@@ -205,4 +205,54 @@ if (!shellCalls.some(call => call.action === 'navigate' && String(call.params.ur
 }
 if (shellResult.results[0].via !== 'cloudshell') throw new Error('Fallback result was not recorded');
 console.log('[executor] UI failure recovered through guarded CloudShell fallback PASS');
+
+const queryCalls = [];
+const queryBridge = {
+  state: { ...fakeState, service: 'ec2', url: 'https://us-east-1.console.aws.amazon.com/ec2/home?region=us-east-1#Instances:' },
+  log: () => {},
+  setState: state => { queryBridge.state = state; },
+  request: async (action, params) => {
+    queryCalls.push({ action, params });
+    if (action === 'cloudshell') return { ok: true, output: '{"Instances":[{"InstanceId":"i-0123456789abcdef0"}]}', markerFound: true };
+    if (action === 'getState') return queryBridge.state;
+    return { ok: true };
+  }
+};
+const queryPlan = {
+  id: 'query-plan',
+  region: 'us-east-1',
+  status: 'approved',
+  readOnly: true,
+  guided: false,
+  request: 'list my EC2 instances',
+  steps: [{
+    label: 'Describe EC2 instances',
+    actionId: 'aws.cli.read',
+    params: { service: 'ec2', operation: 'describe-instances', args: {} }
+  }]
+};
+const queryResult = await executePlan(queryPlan, queryBridge, { cloudShell: { enabled: true } });
+if (!queryResult.ok || queryPlan.status !== 'executed') throw new Error(`Generic CLI query failed: ${queryResult.reason}`);
+if (!queryCalls.some(call => call.action === 'cloudshell' && String(call.params.command).includes('aws ec2 describe-instances'))) {
+  throw new Error('Generic CLI query did not run the structured AWS CLI command');
+}
+if (queryCalls.some(call => call.action === 'navigate' && String(call.params.url).includes('/ec2/home'))) {
+  throw new Error('Read-only CLI query incorrectly navigated for mutation verification');
+}
+if (!queryPlan.steps[0].output?.includes('i-0123456789abcdef0')) throw new Error('CLI output was not stored for the answer');
+console.log('[executor] generic read-only AWS CLI query returns exact output PASS');
+
+let cliDisabled = false;
+const disabledPlan = structuredClone(queryPlan);
+disabledPlan.id = 'cli-disabled-plan';
+disabledPlan.status = 'approved';
+disabledPlan.execution = { stepIndex: 0 };
+disabledPlan.results = [];
+try {
+  const disabledResult = await executePlan(disabledPlan, queryBridge, { cloudShell: { enabled: false } });
+  cliDisabled = !disabledResult.ok && /disabled/i.test(disabledResult.reason || '');
+} catch { cliDisabled = true; }
+if (!cliDisabled) throw new Error('Generic CLI action was allowed with CloudShell disabled');
+console.log('[executor] generic CLI actions refuse to run without CloudShell PASS');
+
 console.log('[executor] ALL PASS');

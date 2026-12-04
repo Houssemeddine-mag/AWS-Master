@@ -944,6 +944,39 @@ const hostedZoneCreate = action({
   ]
 });
 
+// Generic AWS CLI actions. The model chooses service, operation and named
+// arguments; the host builds a single quoted command and runs it in the
+// logged-in CloudShell. These are the path to services without a UI adapter.
+const awsCliChoices = [
+  { param: 'service', question: 'Which AWS CLI service should I use?', kind: 'text', required: true },
+  { param: 'operation', question: 'Which AWS CLI operation should I run?', kind: 'text', required: true },
+  { param: 'args', question: 'What arguments should I pass as a JSON object?', kind: 'text', default: '{}', required: false }
+];
+
+const awsCliRead = action({
+  id: 'aws.cli.read', service: 'aws', label: 'Run a read-only AWS CLI query',
+  risk: 'read', dynamic: true, requiredParams: ['service', 'operation'], choices: awsCliChoices,
+  commands: [{ action: 'getState', params: {} }]
+});
+
+const awsCliCreate = action({
+  id: 'aws.cli.create', service: 'aws', label: 'Run an AWS CLI create operation',
+  risk: 'create', dynamic: true, requiredParams: ['service', 'operation'], choices: awsCliChoices,
+  commands: [{ action: 'getState', params: {} }]
+});
+
+const awsCliConfig = action({
+  id: 'aws.cli.config', service: 'aws', label: 'Run an AWS CLI configuration operation',
+  risk: 'config', dynamic: true, requiredParams: ['service', 'operation'], choices: awsCliChoices,
+  commands: [{ action: 'getState', params: {} }]
+});
+
+const awsCliDestructive = destructive({
+  id: 'aws.cli.destructive', service: 'aws', label: 'Run a destructive AWS CLI operation',
+  dynamic: true, requiredParams: ['service', 'operation'], choices: awsCliChoices,
+  commands: [{ action: 'getState', params: {} }]
+});
+
 // Generic fallback: when no dedicated adapter covers a resource, the model may
 // drive the live console wizard with browser commands read from the page.
 const browserSequence = action({
@@ -986,6 +1019,7 @@ const ACTIONS = [
   rdsCreate, securityGroupCreate, userPolicyAttach, subscriptionCreate,
   queueDelete, dashboardCreate, ecsClusterCreate, hostedZoneCreate,
 
+  awsCliRead, awsCliCreate, awsCliConfig, awsCliDestructive,
   browserSequence
 ];
 
@@ -1062,6 +1096,9 @@ export function renderCommands(action, params = {}) {
     ruleName: 'agent-rule',
     secretName: 'agent-secret',
     secretValue: 'change-me',
+    service: 'ec2',
+    operation: 'describe-instances',
+    args: '{}',
     ...params
   };
 

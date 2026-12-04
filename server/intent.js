@@ -7,7 +7,7 @@ import { listActions, getAction } from './actions/registry.js';
 import { searchDocs, recentUpdates } from './docs/index.js';
 import { maskAccount } from './conversation.js';
 
-const MODES = new Set(['answer', 'plan', 'clarify', 'navigate', 'resume']);
+const MODES = new Set(['answer', 'plan', 'clarify', 'navigate', 'resume', 'query']);
 const BROWSER_COMMANDS = new Set([
   'ping', 'scan', 'getState', 'click', 'type', 'scroll', 'screenshot', 'waitFor', 'assert', 'navigate'
 ]);
@@ -54,10 +54,24 @@ Hard rules:
 - Do not invent resource IDs, statuses, spend, or account details. Use only the supplied live state, docs, and history.
 - If the current console page is the wrong page to answer, return mode "navigate" with consoleTarget.
 - After navigation the host will call you again with fresh state and a mode hint.
+- Prefer the smallest correct set of steps. One precise AWS CLI step is better
+  than a long browser wizard when an aws.cli.* action can do the same work safely.
+  Only use browser.sequence when no CLI or built-in adapter can do the job.
+- For read-only questions that need exact AWS data not visible on the page, use
+  mode "query" with exactly one read-only aws.cli.read step. Supply service,
+  operation, and args as a JSON object of named AWS CLI arguments. Do not use
+  shell syntax, pipes, redirects, profiles, credentials, or region flags.
+- Choose the aws.cli action whose risk matches the operation: describe/list/get
+  -> aws.cli.read; create -> aws.cli.create; update/put/attach/start/enable ->
+  aws.cli.config; delete/terminate/remove/stop/disable -> aws.cli.destructive.
+- The risk must match the operation exactly; a mismatch is rejected by the host.
+- When CLI OUTPUT is supplied, answer only from that output and live state. Be
+  exact and terse: include region, resource IDs/names, counts, and status.
+- Never pad answers with generic advice. Give the specific AWS engineer answer.
 
 Return exactly one JSON object with this shape:
 {
-  "mode": "answer|plan|clarify|navigate|resume",
+  "mode": "answer|plan|clarify|navigate|resume|query",
   "answer": "conversational, truthful answer when mode is answer; include region from live state",
   "readOnly": true,
   "serviceFocus": "aws service slug or null",
@@ -237,13 +251,16 @@ function normalizeDecision(raw, { state, modeHint } = {}) {
 
   // A read-only decision can never carry mutating actions, regardless of what
   // the model emitted. The executor repeats this check before any browser command.
-  const safeSteps = mode === 'plan' && hasMutation && data.readOnly === true
+  let safeSteps = mode === 'plan' && hasMutation && data.readOnly === true
     ? steps.filter(step => getAction(step.actionId)?.risk === 'read')
     : steps;
-  if (mode === 'plan' && !safeSteps.length) throw new Error('Plan contained no valid UI action adapters');
+  if (mode === 'query') safeSteps = steps.filter(step => getAction(step.actionId)?.risk === 'read');
+  if ((mode === 'plan' || mode === 'query') && !safeSteps.length) {
+    throw new Error('Plan contained no valid UI action adapters');
+  }
 
   let answer = String(data.answer || '').trim();
-  if (mode === 'plan') answer = '';
+  if (mode === 'plan' || mode === 'query') answer = '';
   if ((mode === 'answer' || mode === 'clarify') && !answer && !questions.length) {
     throw new Error('Model returned an empty answer');
   }
@@ -268,7 +285,7 @@ function normalizeDecision(raw, { state, modeHint } = {}) {
     consoleTarget: data.consoleTarget || null,
     questions,
     answers,
-    plan: mode === 'plan' ? {
+    plan: (mode === 'plan' || mode === 'query') ? {
       summary: String(data.plan?.summary || 'Execute the requested AWS change.'),
       why: String(data.plan?.why || 'Least-privilege, cost-aware approach.'),
       matchedRule: String(data.plan?.matchedRule || 'custom'),
@@ -281,7 +298,8 @@ function normalizeDecision(raw, { state, modeHint } = {}) {
 }
 
 export async function interpretPrompt({
-  cfg, prompt, state, logger = () => {}, chat, history = [], pendingQuestion = null, outcome = null
+  cfg, prompt, state, logger = () => {}, chat, history = [], pendingQuestion = null, outcome = null,
+  cliOutput = null, modeHint = null
 } = {}) {
   const text = String(prompt || '').trim();
   if (!text) throw new Error('Empty prompt');
@@ -314,6 +332,10 @@ export async function interpretPrompt({
           'LIVE AWS CONSOLE STATE (authoritative):',
           JSON.stringify(stateView),
           '',
+          'AWS CLI OUTPUT FROM THE LOGGED-IN CLOUDSHELL (authoritative when present):',
+          JSON.stringify(cliOutput || null),
+          '',
+          modeHint === 'answer' ? 'MODE HINT: answer the question from the supplied CLI output and live state.' : '',
           'ALLOWED UI ACTION IDS:',
           JSON.stringify(actions),
           '',
